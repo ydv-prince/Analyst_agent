@@ -4,6 +4,8 @@ import cookieParser from 'cookie-parser';
 import dotenv from 'dotenv';
 import mongoose from 'mongoose';
 import { connectDB } from './config/db.js';
+import { assertKekConfig } from './utils/vault.js';
+import { assertJwtConfig } from './utils/token.js';
 import authRoutes from './routes/authRoutes.js';
 import keyRoutes from './routes/keyRoutes.js';
 import sessionRoutes from './routes/sessionRoutes.js';
@@ -88,6 +90,9 @@ app.use(errorHandler);
 
 // Start Server & Connect Database
 const startServer = async () => {
+  // Enforce cryptographic and token readiness in production
+  assertKekConfig();
+  assertJwtConfig();
   const dbConnected = await connectDB();
   app.listen(PORT, () => {
     console.log(`[Server] Running on port ${PORT}`);

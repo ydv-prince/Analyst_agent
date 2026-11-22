@@ -146,28 +146,64 @@ export async function googleAuth(req, res, next) {
       });
     }
 
-    const { sub: googleId, email, name, picture } = payload;
-    const normalizedEmail = email.toLowerCase();
+    const { sub: googleId, email, name, picture, email_verified } = payload || {};
 
-    let user = await User.findOne({
-      $or: [{ googleId }, { email: normalizedEmail }]
-    });
+    if (!googleId) {
+      return res.status(401).json({
+        error: {
+          code: 'INVALID_GOOGLE_TOKEN',
+          message: 'Google token payload is missing subject identity (sub).'
+        }
+      });
+    }
+
+    // 1. Check if an account is already linked to this verified Google sub
+    let user = await User.findOne({ googleId });
 
     if (user) {
-      // Link Google ID if registered locally first
-      if (!user.googleId) {
-        user.googleId = googleId;
-        user.authProvider = user.passwordHash ? 'both' : 'google';
+      // Legitimate authentication for already-linked Google identity
+      // Update avatar only if currently missing; do not overwrite email or profile
+      if (picture && !user.avatarUrl) {
+        user.avatarUrl = picture;
+        await user.save();
       }
+      const token = generateToken(user);
+      setAuthCookie(res, token);
+      return res.status(200).json({
+        user,
+        token
+      });
+    }
+
+    // 2. Account linking by email or new account creation REQUIRES verified email
+    if (!email || typeof email !== 'string' || email_verified !== true) {
+      return res.status(403).json({
+        error: {
+          code: 'UNVERIFIED_EMAIL',
+          message: 'Google account email must be verified to link or create an account.'
+        }
+      });
+    }
+
+    const normalizedEmail = email.trim().toLowerCase();
+
+    // 3. Search for existing local user matching the verified email
+    user = await User.findOne({ email: normalizedEmail });
+
+    if (user) {
+      // Link Google ID to existing verified account
+      user.googleId = googleId;
+      user.authProvider = user.passwordHash ? 'both' : 'google';
       if (picture && !user.avatarUrl) {
         user.avatarUrl = picture;
       }
       await user.save();
     } else {
+      // Create new account for verified Google user
       user = await User.create({
         email: normalizedEmail,
         googleId,
-        displayName: name || 'Data Analyst',
+        displayName: name && typeof name === 'string' && name.trim() ? name.trim() : 'Data Analyst',
         avatarUrl: picture || null,
         authProvider: 'google'
       });
