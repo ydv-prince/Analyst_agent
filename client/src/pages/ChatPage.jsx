@@ -1,5 +1,6 @@
-import React, { useState, useRef, useEffect } from 'react';
-import { useAgent } from '../context/AgentContext.jsx';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
+import { useAgent, SCREENS } from '../context/AgentContext.jsx';
+import { MODEL_CATALOGUE } from '../context/sessionState.js';
 import { MarkdownRenderer } from '../components/MarkdownRenderer.jsx';
 import {
   ArrowBackIcon,
@@ -8,29 +9,69 @@ import {
   PersonIcon,
   SparklesIcon,
   PlusIcon,
-  ArrowUpIcon
+  ArrowUpIcon,
+  SettingsIcon,
+  ExclamationIcon
 } from '../components/Icons.jsx';
 
 /**
  * ChatPage component providing the interactive data analysis conversation interface.
- * Supports user/assistant bubbles, Markdown parsing, simulated file picker interaction,
- * loading indicator, and history clearing.
+ * Enforces session configuration and verified BYOK credential readiness before enabling chat.
  */
 export function ChatPage() {
   const {
     currentSession,
+    activeProvider,
+    activeModel,
+    isConfigured,
     messages,
     isLoading,
     sendMessage,
     clearHistory,
-    goBack
+    goBack,
+    navigateTo,
+    keys,
+    configureSession
   } = useAgent();
 
   const [inputText, setInputText] = useState('');
+  const [selectedProvider, setSelectedProvider] = useState(activeProvider || 'mistral');
+  const [selectedModel, setSelectedModel] = useState(activeModel || 'mistral-large-latest');
+  const [configError, setConfigError] = useState(null);
+  const [isConfiguring, setIsConfiguring] = useState(false);
+
   const messagesEndRef = useRef(null);
   const fileInputRef = useRef(null);
 
-  // Auto-scroll to bottom on new messages or loading state change
+  // Sync local selector if activeProvider/activeModel changes
+  useEffect(() => {
+    if (activeProvider) setSelectedProvider(activeProvider);
+    if (activeModel) setSelectedModel(activeModel);
+  }, [activeProvider, activeModel]);
+
+  // Models filtered strictly by enabled === true for selected provider
+  const eligibleModels = useMemo(() => {
+    return Object.entries(MODEL_CATALOGUE)
+      .filter(([id, meta]) => meta.provider === selectedProvider && meta.enabled === true)
+      .map(([id]) => id);
+  }, [selectedProvider]);
+
+  // Adjust selected model when provider changes
+  useEffect(() => {
+    if (eligibleModels.length > 0 && !eligibleModels.includes(selectedModel)) {
+      setSelectedModel(eligibleModels[0]);
+    }
+  }, [eligibleModels, selectedModel]);
+
+  // Credential readiness check
+  const activeKeyRecord = useMemo(() => {
+    if (!activeProvider || !Array.isArray(keys)) return null;
+    return keys.find((k) => k.provider === activeProvider);
+  }, [activeProvider, keys]);
+
+  const hasVerifiedKey = activeKeyRecord && activeKeyRecord.validationStatus === 'verified';
+  const canChat = isConfigured && hasVerifiedKey;
+
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   };
@@ -39,18 +80,16 @@ export function ChatPage() {
     scrollToBottom();
   }, [messages, isLoading]);
 
-  // File picker simulation helper
   const handleFileChange = (e) => {
     const file = e.target.files?.[0];
     if (file) {
       setInputText(`I've uploaded ${file.name}. Please analyze it.`);
-      // Reset input value so re-selecting same file triggers change
       e.target.value = '';
     }
   };
 
   const handleSend = async () => {
-    if (!inputText.trim() || isLoading) return;
+    if (!canChat || !inputText.trim() || isLoading) return;
     const textToSend = inputText;
     setInputText('');
     await sendMessage(textToSend);
@@ -63,9 +102,28 @@ export function ChatPage() {
     }
   };
 
+  const handleSaveConfig = async () => {
+    if (!selectedProvider || !selectedModel) return;
+    setConfigError(null);
+    setIsConfiguring(true);
+    try {
+      const sessionId = currentSession?.id || currentSession?._id;
+      await configureSession(sessionId, {
+        provider: selectedProvider,
+        model: selectedModel
+      });
+    } catch (err) {
+      setConfigError(err.message || 'Failed to update session configuration.');
+    } finally {
+      setIsConfiguring(false);
+    }
+  };
+
+  const isCertificationPending = selectedProvider === 'gemini' || selectedProvider === 'anthropic';
+
   return (
     <div className="flex flex-col h-screen bg-scaffold text-white font-sans selection:bg-brand-primary/30">
-      {/* Top App Bar (Replicating AppBar in chat_screen.dart) */}
+      {/* Top App Bar */}
       <header className="sticky top-0 z-20 bg-scaffold/90 backdrop-blur-md border-b border-white/5 px-4 sm:px-6 py-3 flex items-center justify-between">
         <div className="flex items-center space-x-3">
           <button
@@ -80,26 +138,143 @@ export function ChatPage() {
             <h1 className="text-base sm:text-lg font-bold font-display text-white">
               Analysis Session
             </h1>
-            <div className="text-xs font-mono text-white/40">
-              {currentSession?.model || 'mistral-large-latest'}
-            </div>
+            {isConfigured ? (
+              <div className="text-xs font-mono text-white/40 flex items-center gap-1.5">
+                <span>{activeProvider} • {currentSession?.model}</span>
+                {hasVerifiedKey ? (
+                  <span className="text-[10px] text-green-400 bg-green-500/10 px-1.5 py-0.5 rounded border border-green-500/20">
+                    Verified Key
+                  </span>
+                ) : (
+                  <span className="text-[10px] text-red-400 bg-red-500/10 px-1.5 py-0.5 rounded border border-red-500/20">
+                    No Verified Key
+                  </span>
+                )}
+              </div>
+            ) : (
+              <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-mono font-medium bg-amber-500/10 text-amber-400 border border-amber-500/20">
+                <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+                Unconfigured
+              </div>
+            )}
           </div>
         </div>
 
-        <button
-          onClick={clearHistory}
-          className="p-2 rounded-xl text-white/60 hover:text-red-400 hover:bg-white/5 transition-colors"
-          title="Clear History"
-          aria-label="Clear History"
-        >
-          <TrashIcon className="w-5 h-5" />
-        </button>
+        <div className="flex items-center space-x-2">
+          <button
+            onClick={() => navigateTo(SCREENS.SETTINGS)}
+            className="p-2 rounded-xl text-white/60 hover:text-white hover:bg-white/5 transition-colors"
+            title="Open BYOK Settings"
+            aria-label="Open Settings"
+          >
+            <SettingsIcon className="w-5 h-5" />
+          </button>
+          <button
+            onClick={clearHistory}
+            className="p-2 rounded-xl text-white/60 hover:text-red-400 hover:bg-white/5 transition-colors"
+            title="Clear History"
+            aria-label="Clear History"
+          >
+            <TrashIcon className="w-5 h-5" />
+          </button>
+        </div>
       </header>
+
+      {/* Contextual Configuration Banner if Unconfigured or Missing Key */}
+      {(!isConfigured || !hasVerifiedKey) && (
+        <div className="bg-amber-500/10 border-b border-amber-500/20 p-4 sm:px-6">
+          <div className="max-w-4xl mx-auto space-y-3">
+            <div className="flex items-start justify-between">
+              <div className="flex items-center space-x-2 text-amber-400 text-xs font-bold uppercase tracking-wider">
+                <ExclamationIcon className="w-4 h-4 flex-shrink-0" />
+                <span>
+                  {!isConfigured
+                    ? 'Session Configuration Required'
+                    : `Verified API Key Required for ${activeProvider}`}
+                </span>
+              </div>
+              <button
+                onClick={() => navigateTo(SCREENS.SETTINGS)}
+                className="text-xs text-brand-primary underline hover:text-brand-primary/80 font-medium"
+              >
+                Manage Keys in Settings →
+              </button>
+            </div>
+
+            {/* Provider and Model Selector */}
+            <div className="bg-black/30 rounded-xl p-3 border border-white/5 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] text-white/60 uppercase font-bold mb-1">
+                    Inference Provider
+                  </label>
+                  <select
+                    value={selectedProvider}
+                    onChange={(e) => setSelectedProvider(e.target.value)}
+                    className="w-full bg-black/60 border border-white/10 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-brand-primary"
+                  >
+                    <option value="mistral">Mistral AI</option>
+                    <option value="openai">OpenAI</option>
+                    <option value="gemini">Google Gemini (Certification Pending)</option>
+                    <option value="anthropic">Anthropic (Certification Pending)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-white/60 uppercase font-bold mb-1">
+                    Model
+                  </label>
+                  {isCertificationPending ? (
+                    <div className="text-xs text-amber-400 bg-amber-500/5 border border-amber-500/20 rounded-lg px-3 py-2">
+                      Certification in progress
+                    </div>
+                  ) : (
+                    <select
+                      value={selectedModel}
+                      onChange={(e) => setSelectedModel(e.target.value)}
+                      className="w-full bg-black/60 border border-white/10 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-brand-primary"
+                    >
+                      {eligibleModels.map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              </div>
+
+              {isCertificationPending && (
+                <p className="text-[11px] text-amber-400/90 leading-relaxed">
+                  Notice: Upstream snapshot retirement requires live adapter re-certification.
+                  Chat inference is temporarily restricted to active providers (Mistral, OpenAI).
+                </p>
+              )}
+
+              {configError && (
+                <div className="text-xs text-red-400 bg-red-500/10 border border-red-500/20 rounded-lg p-2">
+                  {configError}
+                </div>
+              )}
+
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={handleSaveConfig}
+                  disabled={isConfiguring || isCertificationPending}
+                  className="px-4 py-2 rounded-lg bg-brand-primary text-white text-xs font-bold hover:bg-brand-primary/90 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
+                >
+                  {isConfiguring ? 'Persisting Configuration...' : 'Save Session Configuration'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Messages Scroll Area */}
       <main className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
         {messages.length === 0 ? (
-          /* Empty State (Replicating _buildEmptyState in chat_screen.dart) */
           <div className="h-full flex flex-col items-center justify-center text-center p-6 my-auto">
             <div className="p-6 rounded-full bg-white/[0.03] text-brand-primary/50 mb-6">
               <AnalyticsIcon className="w-16 h-16" />
@@ -112,109 +287,95 @@ export function ChatPage() {
             </p>
           </div>
         ) : (
-          /* Message List (Replicating _buildMessageBubble in chat_screen.dart) */
-          messages.map((message, index) => {
-            const isUser = message.role === 'user';
+          messages.map((msg, index) => {
+            const isUser = msg.sender === 'user' || msg.role === 'user';
             return (
               <div
-                key={message.id || index}
-                className={`flex items-start space-x-3 ${
-                  isUser ? 'justify-end' : 'justify-start'
-                }`}
+                key={msg.id || index}
+                className={`flex items-start space-x-3 ${isUser ? 'flex-row-reverse space-x-reverse' : 'flex-row'}`}
               >
-                {/* Assistant Avatar */}
-                {!isUser && (
-                  <div className="w-9 h-9 rounded-full bg-brand-secondary/20 border border-white/10 flex items-center justify-center text-brand-secondary flex-shrink-0">
-                    <SparklesIcon className="w-4 h-4" />
-                  </div>
-                )}
-
                 <div
-                  className={`flex flex-col max-w-[85%] sm:max-w-[75%] ${
-                    isUser ? 'items-end' : 'items-start'
+                  className={`w-8 h-8 rounded-full flex items-center justify-center flex-shrink-0 text-white ${
+                    isUser ? 'bg-white/10' : 'bg-brand-primary text-white shadow-md shadow-brand-primary/20'
                   }`}
                 >
-                  <div
-                    className={`p-4 shadow-md ${
-                      isUser
-                        ? 'bg-brand-primary text-white rounded-2xl rounded-br-sm'
-                        : message.isError
-                        ? 'bg-red-950/40 text-red-200 border border-red-500/30 rounded-2xl rounded-bl-sm'
-                        : 'bg-card text-white/90 border border-white/5 rounded-2xl rounded-bl-sm'
-                    }`}
-                  >
-                    <MarkdownRenderer content={message.content} isUser={isUser} />
-                  </div>
-                  <span className="text-[11px] text-white/25 mt-1 px-1">
-                    {isUser ? 'You' : 'Mistral Analyst'}
-                  </span>
+                  {isUser ? <PersonIcon className="w-4 h-4" /> : <SparklesIcon className="w-4 h-4" />}
                 </div>
 
-                {/* User Avatar */}
-                {isUser && (
-                  <div className="w-9 h-9 rounded-full bg-white/10 border border-white/10 flex items-center justify-center text-white/70 flex-shrink-0">
-                    <PersonIcon className="w-4 h-4" />
+                <div
+                  className={`max-w-[85%] sm:max-w-[75%] rounded-[24px] px-5 py-4 ${
+                    isUser
+                      ? 'bg-gradient-to-br from-brand-primary to-brand-secondary text-white rounded-tr-sm shadow-lg shadow-brand-primary/10'
+                      : 'bg-card border border-white/5 text-white/90 rounded-tl-sm'
+                  }`}
+                >
+                  <div className="text-[11px] font-bold text-white/60 mb-1">
+                    {isUser ? 'You' : 'Mistral Analyst'}
                   </div>
-                )}
+                  {isUser ? (
+                    <p className="text-sm leading-relaxed whitespace-pre-wrap">{msg.content || msg.text}</p>
+                  ) : (
+                    <MarkdownRenderer content={msg.content || msg.text} />
+                  )}
+                </div>
               </div>
             );
           })
         )}
 
-        {/* Loading Indicator (Replicating _buildLoadingIndicator in chat_screen.dart) */}
         {isLoading && (
-          <div className="flex items-start space-x-3 justify-start">
-            <div className="w-9 h-9 rounded-full bg-brand-secondary/20 border border-white/10 flex items-center justify-center text-brand-secondary flex-shrink-0">
+          <div className="flex items-start space-x-3">
+            <div className="w-8 h-8 rounded-full bg-brand-primary flex items-center justify-center flex-shrink-0 text-white shadow-md shadow-brand-primary/20">
               <SparklesIcon className="w-4 h-4" />
             </div>
-            <div className="bg-card rounded-2xl px-4 py-3 border border-white/5 flex items-center space-x-3 shadow-md">
-              <div className="w-3.5 h-3.5 border-2 border-white/20 border-t-white/80 rounded-full animate-spin" />
-              <span className="text-xs text-white/40 font-medium">Thinking...</span>
+            <div className="bg-card border border-white/5 rounded-[24px] rounded-tl-sm px-5 py-4 flex items-center space-x-2">
+              <span className="text-xs text-white/50">Thinking...</span>
+              <div className="w-2 h-2 rounded-full bg-brand-primary animate-pulse" />
+              <div className="w-2 h-2 rounded-full bg-brand-primary animate-pulse delay-75" />
+              <div className="w-2 h-2 rounded-full bg-brand-primary animate-pulse delay-150" />
             </div>
           </div>
         )}
-
         <div ref={messagesEndRef} />
       </main>
 
-      {/* Input Area (Replicating _buildInputArea in chat_screen.dart) */}
+      {/* Input Area */}
       <footer className="bg-surface border-t border-white/5 p-4 sm:p-5">
         <div className="max-w-4xl mx-auto flex items-center space-x-3">
-          {/* Hidden File Picker Input */}
           <input
             type="file"
             ref={fileInputRef}
             onChange={handleFileChange}
             accept=".csv,.json,.xlsx,.parquet"
             className="hidden"
+            disabled={!canChat}
           />
 
-          {/* Plus / Upload Button */}
           <button
             onClick={() => fileInputRef.current?.click()}
-            className="w-10 h-10 rounded-full bg-white/5 hover:bg-white/10 text-white/70 hover:text-white flex items-center justify-center transition-colors flex-shrink-0"
+            disabled={!canChat}
+            className="w-10 h-10 rounded-full bg-white/5 hover:bg-white/10 text-white/70 hover:text-white flex items-center justify-center transition-colors flex-shrink-0 disabled:opacity-30 disabled:cursor-not-allowed"
             title="Upload Data"
             aria-label="Upload Data"
           >
             <PlusIcon className="w-5 h-5" />
           </button>
 
-          {/* Text Input */}
           <div className="flex-1 relative">
             <textarea
               rows={1}
               value={inputText}
               onChange={(e) => setInputText(e.target.value)}
               onKeyDown={handleKeyDown}
+              disabled={!canChat}
               placeholder="Type a message..."
-              className="w-full bg-white/[0.03] border border-white/10 focus:border-brand-primary/50 text-white placeholder-white/25 rounded-[28px] px-6 py-3.5 text-sm resize-none focus:outline-none transition-colors"
+              className="w-full bg-white/[0.03] border border-white/10 focus:border-brand-primary/50 text-white placeholder-white/25 rounded-[28px] px-6 py-3.5 text-sm resize-none focus:outline-none transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
             />
           </div>
 
-          {/* Send Button */}
           <button
             onClick={handleSend}
-            disabled={!inputText.trim() || isLoading}
+            disabled={!canChat || !inputText.trim() || isLoading}
             className="w-11 h-11 rounded-full bg-gradient-to-r from-brand-primary to-brand-secondary text-white flex items-center justify-center shadow-lg hover:opacity-95 active:scale-95 transition-all disabled:opacity-40 disabled:cursor-not-allowed flex-shrink-0"
             title="Send Message"
             aria-label="Send Message"
@@ -228,4 +389,3 @@ export function ChatPage() {
 }
 
 export default ChatPage;
-

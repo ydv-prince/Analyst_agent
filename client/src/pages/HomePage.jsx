@@ -21,7 +21,7 @@ export function HomePage() {
 
   const handleNewAnalysis = async () => {
     try {
-      await startNewSession('Data Analyst', 'mistral-large-latest');
+      await startNewSession({ agentName: 'Data Analyst' });
     } catch (err) {
       console.error('Failed to initialize session:', err);
     }
