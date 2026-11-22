@@ -1,0 +1,1327 @@
+import assert from 'node:assert';
+import mongoose from 'mongoose';
+import dotenv from 'dotenv';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+process.env.NODE_ENV = 'test';
+dotenv.config({ path: path.join(__dirname, '..', '.env') });
+
+import User from '../src/models/User.js';
+import Session from '../src/models/Session.js';
+import Message from '../src/models/Message.js';
+import ApiKey from '../src/models/ApiKey.js';
+import { generateToken } from '../src/utils/token.js';
+import { encryptCredential, buildAad } from '../src/utils/vault.js';
+import { defaultRegistry } from '../src/services/adapters/index.js';
+import { OpenAIAdapter } from '../src/services/adapters/OpenAIAdapter.js';
+import { GeminiAdapter } from '../src/services/adapters/GeminiAdapter.js';
+import { MistralAdapter } from '../src/services/adapters/MistralAdapter.js';
+import { AnthropicAdapter } from '../src/services/adapters/AnthropicAdapter.js';
+
+let passed = 0;
+let failed = 0;
+const results = [];
+
+function recordTest(name, success, details = '') {
+  if (success) {
+    passed++;
+    console.log(`[PASS] ${name}`);
+  } else {
+    failed++;
+    console.error(`[FAIL] ${name} - ${details}`);
+  }
+  results.push({ name, success, details });
+}
+
+/**
+ * Stores an envelope-encrypted BYOK credential for a test user.
+ */
+async function storeUserKey(userId, provider, rawKey, status = 'verified') {
+  const aad = buildAad({
+    userId: userId.toString(),
+    provider,
+    contextVersion: 'v1'
+  });
+  const encrypted = encryptCredential(rawKey, 1, aad);
+
+  return await ApiKey.findOneAndUpdate(
+    { userId, provider },
+    {
+      $set: {
+        encryptedKey: encrypted.encryptedKey,
+        wrappedDek: encrypted.wrappedDek,
+        nonce: encrypted.nonce,
+        authTag: encrypted.authTag,
+        keyVersion: 1,
+        aadVersion: 'v1',
+        keyMask: encrypted.keyMask,
+        validationStatus: status,
+        lastValidatedAt: new Date()
+      }
+    },
+    { upsert: true, new: true }
+  );
+}
+
+async function runChatByokTestSuite() {
+  console.log('='.repeat(70));
+  console.log('PHASE 3.3: CHAT CONTROLLER INTEGRATION WITH BYOK VAULT TEST SUITE');
+  console.log('='.repeat(70));
+
+  const mongoURI = process.env.MONGODB_URI;
+  if (!mongoURI) {
+    console.error('MONGODB_URI missing in server/.env');
+    process.exit(1);
+  }
+
+  await mongoose.connect(mongoURI);
+  await User.init();
+  await Session.init();
+  await Message.init();
+  await ApiKey.init();
+
+  // Register adapters with default models in defaultRegistry for fallback resolution tests
+  defaultRegistry.registerAdapter('mistral', new MistralAdapter({ defaultModel: 'mistral-large-latest' }));
+  defaultRegistry.registerAdapter('openai', new OpenAIAdapter({ defaultModel: 'gpt-4o' }));
+  defaultRegistry.registerAdapter('anthropic', new AnthropicAdapter({ defaultModel: 'claude-3-5-sonnet-20241022' }));
+  defaultRegistry.registerAdapter('gemini', new GeminiAdapter({ defaultModel: 'gemini-1.5-pro' }));
+
+  const { default: app } = await import('../src/server.js');
+
+  // Start dedicated HTTP wire test server
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, () => resolve(s));
+  });
+  const port = server.address().port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  let userA = null;
+  let userB = null;
+  let tokenA = null;
+  let tokenB = null;
+  let sessionA = null;
+  let sessionB = null;
+
+  const originalFetch = globalThis.fetch;
+
+  try {
+    // -------------------------------------------------------------
+    // Setup: Provision Tenant A and Tenant B
+    // -------------------------------------------------------------
+    await User.deleteMany({ email: { $in: ['chat_byok_a@example.com', 'chat_byok_b@example.com'] } });
+    await Session.deleteMany({ agentName: { $regex: /^TestChatBYOK_/ } });
+
+    userA = await User.create({
+      email: 'chat_byok_a@example.com',
+      password: 'Password123!',
+      name: 'Chat BYOK User A'
+    });
+    tokenA = generateToken(userA);
+
+    userB = await User.create({
+      email: 'chat_byok_b@example.com',
+      password: 'Password123!',
+      name: 'Chat BYOK User B'
+    });
+    tokenB = generateToken(userB);
+
+    await ApiKey.deleteMany({ userId: { $in: [userA._id, userB._id] } });
+
+    sessionA = await Session.create({
+      userId: userA._id,
+      agentName: 'TestChatBYOK_Session_A',
+      provider: 'mistral',
+      model: 'mistral-large-latest'
+    });
+
+    sessionB = await Session.create({
+      userId: userB._id,
+      agentName: 'TestChatBYOK_Session_B',
+      provider: 'mistral',
+      model: 'mistral-large-latest'
+    });
+
+    // -------------------------------------------------------------
+    // Test 1: Authenticated Mistral inference with owner's key
+    // -------------------------------------------------------------
+    try {
+      const MISTRAL_KEY = 'mistral-secret-key-user-a-12345';
+      await storeUserKey(userA._id, 'mistral', MISTRAL_KEY, 'verified');
+
+      let capturedUrl = null;
+      let capturedHeaders = null;
+
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && url.includes('mistral.ai')) {
+          capturedUrl = url;
+          capturedHeaders = opts.headers;
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: { content: 'Mistral analysis complete: 42 outliers identified.' },
+                  finish_reason: 'stop'
+                }
+              ],
+              model: 'mistral-large-latest',
+              usage: { prompt_tokens: 12, completion_tokens: 20, total_tokens: 32 }
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return originalFetch(url, opts);
+      };
+
+      const res = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: sessionA._id.toString(),
+          content: 'Run outlier analysis',
+          provider: 'mistral',
+          model: 'mistral-large-latest'
+        })
+      });
+
+      const data = await res.json();
+
+      const ok =
+        res.status === 200 &&
+        capturedUrl === 'https://api.mistral.ai/v1/chat/completions' &&
+        capturedHeaders['Authorization'] === `Bearer ${MISTRAL_KEY}` &&
+        data.role === 'assistant' &&
+        data.content === 'Mistral analysis complete: 42 outliers identified.' &&
+        data.isError === false;
+
+      recordTest(
+        '1. Authenticated Mistral inference with owner key',
+        ok,
+        `Status=${res.status}, AuthHeader=${capturedHeaders?.['Authorization'] ? 'Present' : 'Missing'}`
+      );
+    } catch (err) {
+      recordTest('1. Authenticated Mistral inference with owner key', false, err.message);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // -------------------------------------------------------------
+    // Test 2: Authenticated OpenAI inference with owner's key
+    // -------------------------------------------------------------
+    try {
+      const OPENAI_KEY = 'sk-proj-openai-secret-key-user-a-999';
+      await storeUserKey(userA._id, 'openai', OPENAI_KEY, 'verified');
+
+      let capturedUrl = null;
+      let capturedHeaders = null;
+
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && url.includes('api.openai.com')) {
+          capturedUrl = url;
+          capturedHeaders = opts.headers;
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: { content: 'OpenAI model result: Correlation matrix computed.' },
+                  finish_reason: 'stop'
+                }
+              ],
+              model: 'gpt-4o',
+              usage: { prompt_tokens: 15, completion_tokens: 25, total_tokens: 40 }
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return originalFetch(url, opts);
+      };
+
+      const res = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: sessionA._id.toString(),
+          content: 'Compute correlation matrix',
+          provider: 'openai',
+          model: 'gpt-4o'
+        })
+      });
+
+      const data = await res.json();
+
+      const ok =
+        res.status === 200 &&
+        capturedUrl === 'https://api.openai.com/v1/chat/completions' &&
+        capturedHeaders['Authorization'] === `Bearer ${OPENAI_KEY}` &&
+        data.role === 'assistant' &&
+        data.content === 'OpenAI model result: Correlation matrix computed.' &&
+        data.isError === false;
+
+      recordTest(
+        '2. Authenticated OpenAI inference with owner key',
+        ok,
+        `Status=${res.status}, URL=${capturedUrl}`
+      );
+    } catch (err) {
+      recordTest('2. Authenticated OpenAI inference with owner key', false, err.message);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // -------------------------------------------------------------
+    // Test 3: Authenticated Anthropic inference with owner's key
+    // -------------------------------------------------------------
+    try {
+      const ANTHROPIC_KEY = 'sk-ant-anthropic-secret-key-user-a-888';
+      await storeUserKey(userA._id, 'anthropic', ANTHROPIC_KEY, 'verified');
+
+      let capturedUrl = null;
+      let capturedHeaders = null;
+
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && url.includes('api.anthropic.com')) {
+          capturedUrl = url;
+          capturedHeaders = opts.headers;
+          return new Response(
+            JSON.stringify({
+              content: [{ type: 'text', text: 'Anthropic summary: Distribution exhibits positive skew.' }],
+              stop_reason: 'end_turn',
+              model: 'claude-3-5-sonnet-20241022',
+              usage: { input_tokens: 20, output_tokens: 22 }
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return originalFetch(url, opts);
+      };
+
+      const res = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: sessionA._id.toString(),
+          content: 'Analyze distribution skew',
+          provider: 'anthropic',
+          model: 'claude-3-5-sonnet-20241022'
+        })
+      });
+
+      const data = await res.json();
+
+      const ok =
+        res.status === 200 &&
+        capturedUrl === 'https://api.anthropic.com/v1/messages' &&
+        capturedHeaders['x-api-key'] === ANTHROPIC_KEY &&
+        capturedHeaders['anthropic-version'] === '2023-06-01' &&
+        data.role === 'assistant' &&
+        data.content === 'Anthropic summary: Distribution exhibits positive skew.' &&
+        data.isError === false;
+
+      recordTest(
+        '3. Authenticated Anthropic inference with owner key',
+        ok,
+        `Status=${res.status}, x-api-key verified`
+      );
+    } catch (err) {
+      recordTest('3. Authenticated Anthropic inference with owner key', false, err.message);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // -------------------------------------------------------------
+    // Test 4: Authenticated Gemini inference with owner's key
+    // -------------------------------------------------------------
+    try {
+      const GEMINI_KEY = 'AIzaSy-gemini-secret-key-user-a-777';
+      await storeUserKey(userA._id, 'gemini', GEMINI_KEY, 'verified');
+
+      let capturedUrl = null;
+      let capturedHeaders = null;
+
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && url.includes('generativelanguage.googleapis.com')) {
+          capturedUrl = url;
+          capturedHeaders = opts.headers;
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: { parts: [{ text: 'Gemini statistical report: p-value < 0.001.' }] },
+                  finishReason: 'STOP'
+                }
+              ],
+              usageMetadata: { promptTokenCount: 14, candidatesTokenCount: 18, totalTokenCount: 32 }
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return originalFetch(url, opts);
+      };
+
+      const res = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: sessionA._id.toString(),
+          content: 'Calculate p-value',
+          provider: 'gemini',
+          model: 'gemini-1.5-pro'
+        })
+      });
+
+      const data = await res.json();
+
+      const ok =
+        res.status === 200 &&
+        capturedUrl.includes('generativelanguage.googleapis.com') &&
+        !capturedUrl.includes('key=') &&
+        capturedHeaders['x-goog-api-key'] === GEMINI_KEY &&
+        data.role === 'assistant' &&
+        data.content === 'Gemini statistical report: p-value < 0.001.' &&
+        data.isError === false;
+
+      recordTest(
+        '4. Authenticated Gemini inference with owner key (Header-only auth)',
+        ok,
+        `Status=${res.status}, HeaderAuth=${capturedHeaders?.['x-goog-api-key'] ? 'Verified' : 'Missing'}`
+      );
+    } catch (err) {
+      recordTest('4. Authenticated Gemini inference with owner key', false, err.message);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // -------------------------------------------------------------
+    // Test 5: Missing credential rejection
+    // -------------------------------------------------------------
+    try {
+      await ApiKey.deleteOne({ userId: userA._id, provider: 'anthropic' });
+
+      const countBefore = await Message.countDocuments({ sessionId: sessionA._id });
+
+      const res = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: sessionA._id.toString(),
+          content: 'Test missing key rejection',
+          provider: 'anthropic',
+          model: 'claude-3-5-sonnet-20241022'
+        })
+      });
+
+      const data = await res.json();
+      const countAfter = await Message.countDocuments({ sessionId: sessionA._id });
+
+      const ok =
+        res.status === 404 &&
+        data.error?.code === 'KEY_NOT_FOUND' &&
+        countBefore === countAfter;
+
+      recordTest(
+        '5. Missing credential rejection',
+        ok,
+        `Status=${res.status}, Code=${data.error?.code}, MessagesPersisted=0`
+      );
+    } catch (err) {
+      recordTest('5. Missing credential rejection', false, err.message);
+    }
+
+    // -------------------------------------------------------------
+    // Test 6: Finding 2 — Enforce verified credential status policy
+    // -------------------------------------------------------------
+    try {
+      let inferenceAttempted = false;
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && (url.includes('api.openai.com') || url.includes('mistral.ai'))) {
+          inferenceAttempted = true;
+          return new Response(JSON.stringify({}), { status: 200 });
+        }
+        return originalFetch(url, opts);
+      };
+
+      const countBefore = await Message.countDocuments({ sessionId: sessionA._id });
+
+      // Subtest 6.1: Reject 'unverified' status
+      await storeUserKey(userA._id, 'openai', 'sk-unverified-key', 'unverified');
+      const resUnverified = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+        body: JSON.stringify({ sessionId: sessionA._id.toString(), content: 'Test unverified', provider: 'openai', model: 'gpt-4o' })
+      });
+      const dataUnverified = await resUnverified.json();
+
+      // Subtest 6.2: Reject 'rate_limited' status
+      await storeUserKey(userA._id, 'openai', 'sk-ratelimited-key', 'rate_limited');
+      const resRateLimited = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+        body: JSON.stringify({ sessionId: sessionA._id.toString(), content: 'Test rate_limited', provider: 'openai', model: 'gpt-4o' })
+      });
+      const dataRateLimited = await resRateLimited.json();
+
+      // Subtest 6.3: Reject 'invalid' status
+      await storeUserKey(userA._id, 'openai', 'sk-invalid-key', 'invalid');
+      const resInvalid = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+        body: JSON.stringify({ sessionId: sessionA._id.toString(), content: 'Test invalid', provider: 'openai', model: 'gpt-4o' })
+      });
+      const dataInvalid = await resInvalid.json();
+
+      // Subtest 6.4: Reject 'expired' status
+      await storeUserKey(userA._id, 'openai', 'sk-expired-key', 'expired');
+      const resExpired = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+        body: JSON.stringify({ sessionId: sessionA._id.toString(), content: 'Test expired', provider: 'openai', model: 'gpt-4o' })
+      });
+      const dataExpired = await resExpired.json();
+
+      // Subtest 6.5: Reject unsupported/unknown status fail-closed
+      await ApiKey.updateOne({ userId: userA._id, provider: 'openai' }, { $set: { validationStatus: 'corrupted_status' } });
+      const resUnsupported = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+        body: JSON.stringify({ sessionId: sessionA._id.toString(), content: 'Test corrupted status', provider: 'openai', model: 'gpt-4o' })
+      });
+      const dataUnsupported = await resUnsupported.json();
+
+      const countAfter = await Message.countDocuments({ sessionId: sessionA._id });
+
+      const ok =
+        resUnverified.status === 400 && dataUnverified.error?.code === 'UNVERIFIED_PROVIDER_KEY' &&
+        resRateLimited.status === 400 && dataRateLimited.error?.code === 'RATE_LIMITED_PROVIDER_KEY' &&
+        resInvalid.status === 400 && dataInvalid.error?.code === 'INVALID_PROVIDER_KEY' &&
+        resExpired.status === 400 && dataExpired.error?.code === 'EXPIRED_PROVIDER_KEY' &&
+        resUnsupported.status === 400 && dataUnsupported.error?.code === 'INVALID_CREDENTIAL_STATUS' &&
+        !inferenceAttempted &&
+        countBefore === countAfter;
+
+      recordTest(
+        '6. Enforce verified credential status (Only verified accepted, all others rejected fail-closed)',
+        ok,
+        `Unverified=${resUnverified.status}, RateLimited=${resRateLimited.status}, Invalid=${resInvalid.status}, Expired=${resExpired.status}, Unknown=${resUnsupported.status}, InferenceAttempted=${inferenceAttempted}`
+      );
+    } catch (err) {
+      recordTest('6. Enforce verified credential status', false, err.message);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // -------------------------------------------------------------
+    // Test 7: Credential belonging to another user is never used
+    // -------------------------------------------------------------
+    try {
+      await ApiKey.deleteOne({ userId: userA._id, provider: 'openai' });
+      await storeUserKey(userB._id, 'openai', 'sk-user-b-private-key-11111', 'verified');
+
+      const countBefore = await Message.countDocuments({ sessionId: sessionA._id });
+
+      const res = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: sessionA._id.toString(),
+          content: 'Attempting cross-tenant credential theft',
+          provider: 'openai',
+          model: 'gpt-4o'
+        })
+      });
+
+      const data = await res.json();
+      const countAfter = await Message.countDocuments({ sessionId: sessionA._id });
+
+      const ok =
+        res.status === 404 &&
+        data.error?.code === 'KEY_NOT_FOUND' &&
+        countBefore === countAfter;
+
+      recordTest(
+        '7. Credential belonging to another user is never used (Tenant Key Isolation)',
+        ok,
+        `User A received 404 KEY_NOT_FOUND even though User B had an active OpenAI key`
+      );
+    } catch (err) {
+      recordTest('7. Credential belonging to another user is never used', false, err.message);
+    }
+
+    // -------------------------------------------------------------
+    // Test 8: Client-supplied user ID cannot override authenticated ownership
+    // -------------------------------------------------------------
+    try {
+      await storeUserKey(userA._id, 'mistral', 'mistral-user-a-valid-key', 'verified');
+
+      let capturedAuthHeader = null;
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && url.includes('mistral.ai')) {
+          capturedAuthHeader = opts.headers['Authorization'];
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: 'Legitimate owner response.' }, finish_reason: 'stop' }],
+              model: 'mistral-large-latest'
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return originalFetch(url, opts);
+      };
+
+      const res = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: sessionA._id.toString(),
+          content: 'Prompt with forged userId',
+          provider: 'mistral',
+          model: 'mistral-large-latest',
+          userId: userB._id.toString() // ATTACK VECTOR: forged userId
+        })
+      });
+
+      const data = await res.json();
+
+      const ok =
+        res.status === 200 &&
+        capturedAuthHeader === 'Bearer mistral-user-a-valid-key' &&
+        data.role === 'assistant' &&
+        data.content === 'Legitimate owner response.';
+
+      recordTest(
+        '8. Client-supplied user ID cannot override authenticated ownership',
+        ok,
+        `Authenticated context req.user._id strictly enforced; client body userId ignored`
+      );
+    } catch (err) {
+      recordTest('8. Client-supplied user ID cannot override authenticated ownership', false, err.message);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // -------------------------------------------------------------
+    // Test 9: Finding 1 — Strict provider input validation
+    // -------------------------------------------------------------
+    try {
+      let inferenceCalled = false;
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && url.includes('mistral.ai')) {
+          inferenceCalled = true;
+          return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 });
+        }
+        return originalFetch(url, opts);
+      };
+
+      const countBefore = await Message.countDocuments({ sessionId: sessionA._id });
+
+      // Subtest 9.1: Blank provider string ""
+      const resEmpty = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+        body: JSON.stringify({ sessionId: sessionA._id.toString(), content: 'Test empty provider', provider: '' })
+      });
+      const dataEmpty = await resEmpty.json();
+
+      // Subtest 9.2: Whitespace provider "   "
+      const resWhitespace = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+        body: JSON.stringify({ sessionId: sessionA._id.toString(), content: 'Test whitespace provider', provider: '   ' })
+      });
+      const dataWhitespace = await resWhitespace.json();
+
+      // Subtest 9.3: Non-string provider (number 123)
+      const resNumber = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+        body: JSON.stringify({ sessionId: sessionA._id.toString(), content: 'Test number provider', provider: 123 })
+      });
+      const dataNumber = await resNumber.json();
+
+      // Subtest 9.4: Non-string provider (null)
+      const resNull = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+        body: JSON.stringify({ sessionId: sessionA._id.toString(), content: 'Test null provider', provider: null })
+      });
+      const dataNull = await resNull.json();
+
+      // Subtest 9.5: Unsupported provider string
+      const resUnsupported = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+        body: JSON.stringify({ sessionId: sessionA._id.toString(), content: 'Test unsupported provider', provider: 'unsupported-llm' })
+      });
+      const dataUnsupported = await resUnsupported.json();
+
+      // Subtest 9.6: Omitted provider without session provider
+      const unassignedSession = await Session.create({ userId: userA._id, agentName: 'No Provider Session', provider: null });
+      const resMissing = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+        body: JSON.stringify({ sessionId: unassignedSession._id.toString(), content: 'Test missing provider' })
+      });
+      const dataMissing = await resMissing.json();
+
+      const countAfter = await Message.countDocuments({ sessionId: sessionA._id });
+
+      const ok =
+        resEmpty.status === 400 && dataEmpty.error?.code === 'INVALID_PROVIDER' &&
+        resWhitespace.status === 400 && dataWhitespace.error?.code === 'INVALID_PROVIDER' &&
+        resNumber.status === 400 && dataNumber.error?.code === 'INVALID_PROVIDER' &&
+        resNull.status === 400 && dataNull.error?.code === 'INVALID_PROVIDER' &&
+        resUnsupported.status === 400 && dataUnsupported.error?.code === 'UNSUPPORTED_PROVIDER' &&
+        resMissing.status === 400 && dataMissing.error?.code === 'MISSING_PROVIDER' &&
+        !inferenceCalled &&
+        countBefore === countAfter;
+
+      recordTest(
+        '9. Strict provider input validation (Rejects empty, whitespace, non-string, unsupported without fallback)',
+        ok,
+        `Empty=${resEmpty.status}, Whitespace=${resWhitespace.status}, Number=${resNumber.status}, Null=${resNull.status}, Unsupported=${resUnsupported.status}, Missing=${resMissing.status}`
+      );
+    } catch (err) {
+      recordTest('9. Strict provider input validation', false, err.message);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // -------------------------------------------------------------
+    // Test 10: Credential decryption failure
+    // -------------------------------------------------------------
+    try {
+      await ApiKey.updateOne(
+        { userId: userA._id, provider: 'mistral' },
+        { $set: { authTag: '00000000000000000000000000000000' } }
+      );
+
+      const countBefore = await Message.countDocuments({ sessionId: sessionA._id });
+
+      const res = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: sessionA._id.toString(),
+          content: 'Trigger decryption failure',
+          provider: 'mistral',
+          model: 'mistral-large-latest'
+        })
+      });
+
+      const data = await res.json();
+      const countAfter = await Message.countDocuments({ sessionId: sessionA._id });
+
+      const noLeakage =
+        !JSON.stringify(data).includes('authTag') &&
+        !JSON.stringify(data).includes('DEK') &&
+        !JSON.stringify(data).includes('wrappedDek');
+
+      const ok =
+        res.status === 500 &&
+        data.error?.code === 'CREDENTIAL_DECRYPTION_FAILED' &&
+        noLeakage &&
+        countBefore === countAfter;
+
+      recordTest(
+        '10. Credential decryption failure handling (Zero internal cryptographic leakage)',
+        ok,
+        `Status=${res.status}, Code=${data.error?.code}, CryptographicInternalsLeaked=${!noLeakage}`
+      );
+    } catch (err) {
+      recordTest('10. Credential decryption failure', false, err.message);
+    }
+
+    // -------------------------------------------------------------
+    // Test 11: Adapter/provider authentication failure
+    // -------------------------------------------------------------
+    try {
+      await storeUserKey(userA._id, 'mistral', 'mistral-revoked-upstream-key', 'verified');
+
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && url.includes('mistral.ai')) {
+          return new Response(
+            JSON.stringify({ message: 'Unauthorized: Invalid API key' }),
+            { status: 401, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return originalFetch(url, opts);
+      };
+
+      const res = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: sessionA._id.toString(),
+          content: 'Upstream 401 test',
+          provider: 'mistral',
+          model: 'mistral-large-latest'
+        })
+      });
+
+      const data = await res.json();
+
+      const ok =
+        res.status === 401 &&
+        data.error?.code === 'AUTH_FAILED' &&
+        data.message?.isError === true;
+
+      recordTest(
+        '11. Adapter/provider authentication failure (401 Upstream)',
+        ok,
+        `Status=${res.status}, Code=${data.error?.code}, isErrorBubbleSaved=${data.message?.isError}`
+      );
+    } catch (err) {
+      recordTest('11. Adapter/provider authentication failure', false, err.message);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // -------------------------------------------------------------
+    // Test 12: Provider timeout or network failure
+    // -------------------------------------------------------------
+    try {
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && url.includes('mistral.ai')) {
+          throw new TypeError('fetch failed: ECONNREFUSED 127.0.0.1:443');
+        }
+        return originalFetch(url, opts);
+      };
+
+      const res = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: sessionA._id.toString(),
+          content: 'Network connection dropped',
+          provider: 'mistral',
+          model: 'mistral-large-latest'
+        })
+      });
+
+      const data = await res.json();
+
+      const ok =
+        res.status === 502 &&
+        data.error?.code === 'NETWORK_ERROR' &&
+        data.message?.isError === true;
+
+      recordTest(
+        '12. Provider network / socket failure (502 NETWORK_ERROR)',
+        ok,
+        `Status=${res.status}, Code=${data.error?.code}, ErrorBubbleSaved=${data.message?.isError}`
+      );
+    } catch (err) {
+      recordTest('12. Provider timeout or network failure', false, err.message);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // -------------------------------------------------------------
+    // Test 13: Session ownership enforcement before inference
+    // -------------------------------------------------------------
+    try {
+      const countBefore = await Message.countDocuments({ sessionId: sessionA._id });
+
+      const res = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenB}` // User B token
+        },
+        body: JSON.stringify({
+          sessionId: sessionA._id.toString(), // Session A belongs strictly to User A
+          content: 'Unauthorized session injection attempt',
+          provider: 'mistral',
+          model: 'mistral-large-latest'
+        })
+      });
+
+      const data = await res.json();
+      const countAfter = await Message.countDocuments({ sessionId: sessionA._id });
+
+      const ok =
+        res.status === 404 &&
+        data.error?.code === 'SESSION_NOT_FOUND' &&
+        countBefore === countAfter;
+
+      recordTest(
+        '13. Session ownership enforcement before inference (Tenant Session Isolation)',
+        ok,
+        `User B rejected with 404 SESSION_NOT_FOUND, session message count unmodified`
+      );
+    } catch (err) {
+      recordTest('13. Session ownership enforcement before inference', false, err.message);
+    }
+
+    // -------------------------------------------------------------
+    // Test 14: Failed inference does not persist a false successful assistant response
+    // -------------------------------------------------------------
+    try {
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && url.includes('mistral.ai')) {
+          return new Response(
+            JSON.stringify({ message: 'Rate limit exceeded' }),
+            { status: 429, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return originalFetch(url, opts);
+      };
+
+      const res = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: sessionA._id.toString(),
+          content: 'Trigger 429 rate limit',
+          provider: 'mistral',
+          model: 'mistral-large-latest'
+        })
+      });
+
+      const data = await res.json();
+
+      const assistantMessages = await Message.find({
+        sessionId: sessionA._id,
+        role: 'assistant'
+      }).sort({ timestamp: -1 });
+
+      const latestAssistantMsg = assistantMessages[0];
+      const hasFalseSuccess = assistantMessages.some((m) => m.isError !== true && m.content.includes('Rate limit'));
+
+      const ok =
+        res.status === 429 &&
+        data.error?.code === 'RATE_LIMITED' &&
+        latestAssistantMsg?.isError === true &&
+        !hasFalseSuccess;
+
+      recordTest(
+        '14. Failed inference does not persist a false successful assistant response',
+        ok,
+        `Status=429, ErrorBubble isError=true, FalseSuccessfulAssistantMessage=${hasFalseSuccess}`
+      );
+    } catch (err) {
+      recordTest('14. Failed inference does not persist a false successful assistant response', false, err.message);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // -------------------------------------------------------------
+    // Test 15: Finding 4 — Accurate credential leakage test with logging inspection
+    // -------------------------------------------------------------
+    {
+      const CANARY_KEY = 'CANARY_SECRET_API_KEY_ABCD_1234567890';
+      const capturedLogs = [];
+      const origLog = console.log;
+      const origError = console.error;
+      const origWarn = console.warn;
+      const origInfo = console.info;
+
+      try {
+        await storeUserKey(userA._id, 'mistral', CANARY_KEY, 'verified');
+
+        // Intercept application logging
+        console.log = (...args) => {
+          capturedLogs.push(args.map((a) => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' '));
+          origLog.apply(console, args);
+        };
+        console.error = (...args) => {
+          capturedLogs.push(args.map((a) => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' '));
+          origError.apply(console, args);
+        };
+        console.warn = (...args) => {
+          capturedLogs.push(args.map((a) => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' '));
+          origWarn.apply(console, args);
+        };
+        console.info = (...args) => {
+          capturedLogs.push(args.map((a) => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' '));
+          origInfo.apply(console, args);
+        };
+
+        // Subtest 15A: Success flow
+        globalThis.fetch = async (url, opts) => {
+          if (typeof url === 'string' && url.includes('mistral.ai')) {
+            return new Response(
+              JSON.stringify({
+                choices: [{ message: { content: 'Safe completion text.' }, finish_reason: 'stop' }],
+                model: 'mistral-large-latest'
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          return originalFetch(url, opts);
+        };
+
+        const resSuccess = await originalFetch(`${baseUrl}/api/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+          body: JSON.stringify({
+            sessionId: sessionA._id.toString(),
+            content: 'Test canary leak success',
+            provider: 'mistral',
+            model: 'mistral-large-latest'
+          })
+        });
+        const textSuccess = await resSuccess.text();
+
+        // Subtest 15B: Error flow (simulating upstream provider echoing the key in error message)
+        globalThis.fetch = async (url, opts) => {
+          if (typeof url === 'string' && url.includes('mistral.ai')) {
+            return new Response(
+              JSON.stringify({ error: { message: `Key ${CANARY_KEY} quota exceeded` } }),
+              { status: 429, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          return originalFetch(url, opts);
+        };
+
+        const resError = await originalFetch(`${baseUrl}/api/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+          body: JSON.stringify({
+            sessionId: sessionA._id.toString(),
+            content: 'Test canary leak error',
+            provider: 'mistral',
+            model: 'mistral-large-latest'
+          })
+        });
+        const textError = await resError.text();
+
+        // Check DB persisted messages
+        const dbMessages = await Message.find({ sessionId: sessionA._id });
+        const canaryInDb = dbMessages.some((m) => m.content.includes(CANARY_KEY));
+        const canaryInLogs = capturedLogs.some((l) => l.includes(CANARY_KEY));
+        const canaryInSuccess = textSuccess.includes(CANARY_KEY);
+        const canaryInError = textError.includes(CANARY_KEY);
+
+        const canaryFound = canaryInLogs || canaryInSuccess || canaryInError || canaryInDb;
+        const ok = !canaryFound;
+
+        recordTest(
+          '15. Accurate credential leakage test (Logs, response bodies, and database inspected)',
+          ok,
+          ok ? 'Zero canary credential leakage across logs, responses, and DB' : 'Credential leakage detected'
+        );
+      } catch (err) {
+        recordTest('15. Accurate credential leakage test', false, 'Test error: ' + err.message);
+      } finally {
+        console.log = origLog;
+        console.error = origError;
+        console.warn = origWarn;
+        console.info = origInfo;
+        globalThis.fetch = originalFetch;
+      }
+    }
+
+    // -------------------------------------------------------------
+    // Test 16: Successful inference persists the correct user and assistant messages
+    // -------------------------------------------------------------
+    try {
+      await Message.deleteMany({ sessionId: sessionA._id });
+      await storeUserKey(userA._id, 'mistral', 'mistral-valid-key-persisted-16', 'verified');
+
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && url.includes('mistral.ai')) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: { content: 'Verified assistant response: Analysis pipeline finished.' },
+                  finish_reason: 'stop'
+                }
+              ],
+              model: 'mistral-large-latest',
+              usage: { prompt_tokens: 10, completion_tokens: 15, total_tokens: 25 }
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return originalFetch(url, opts);
+      };
+
+      const promptText = 'Run end-to-end regression validation';
+      const res = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: sessionA._id.toString(),
+          content: promptText,
+          provider: 'mistral',
+          model: 'mistral-large-latest'
+        })
+      });
+
+      const resData = await res.json();
+      const messages = await Message.find({ sessionId: sessionA._id }).sort({ timestamp: 1 });
+
+      const ok =
+        res.status === 200 &&
+        messages.length === 2 &&
+        messages[0].role === 'user' &&
+        messages[0].content === promptText &&
+        messages[0].isError === false &&
+        messages[1].role === 'assistant' &&
+        messages[1].content === 'Verified assistant response: Analysis pipeline finished.' &&
+        messages[1].isError === false &&
+        resData.content === 'Verified assistant response: Analysis pipeline finished.';
+
+      recordTest(
+        '16. Successful inference persists the correct user and assistant messages',
+        ok,
+        `MessagesCount=2, UserMsgRole=${messages[0]?.role}, AssistantMsgRole=${messages[1]?.role}`
+      );
+    } catch (err) {
+      recordTest('16. Successful inference persists the correct user and assistant messages', false, err.message);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // -------------------------------------------------------------
+    // Test 17: Finding 3 — Provider/Model consistency regression suite
+    // -------------------------------------------------------------
+    try {
+      await storeUserKey(userA._id, 'openai', 'sk-openai-model-test-key', 'verified');
+      await storeUserKey(userA._id, 'gemini', 'AIzaSy-gemini-model-test-key', 'verified');
+      await storeUserKey(userA._id, 'mistral', 'mistral-model-test-key', 'verified');
+
+      // 17.1: OpenAI session with default Mistral model and no request model
+      // Session has provider: 'openai', but schema defaulted model to 'mistral-large-latest'
+      const openAiSessionWithMistralModel = await Session.create({
+        userId: userA._id,
+        agentName: 'OpenAI Session with Mistral Default',
+        provider: 'openai',
+        model: 'mistral-large-latest'
+      });
+
+      let capturedOpenAiPayload = null;
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && url.includes('api.openai.com')) {
+          capturedOpenAiPayload = JSON.parse(opts.body);
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: 'OpenAI success with default model' }, finish_reason: 'stop' }],
+              model: 'gpt-4o'
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return originalFetch(url, opts);
+      };
+
+      const res17_1 = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+        body: JSON.stringify({
+          sessionId: openAiSessionWithMistralModel._id.toString(),
+          content: 'Test 17.1 prompt'
+          // provider omitted: uses session.provider ('openai'); model omitted: must NOT send 'mistral-large-latest'
+        })
+      });
+      const data17_1 = await res17_1.json();
+
+      const ok17_1 =
+        res17_1.status === 200 &&
+        capturedOpenAiPayload !== null &&
+        capturedOpenAiPayload.model === 'gpt-4o' && // Adapter default applied
+        capturedOpenAiPayload.model !== 'mistral-large-latest';
+
+      // 17.2: Gemini session with default Mistral model and no request model
+      const geminiSessionWithMistralModel = await Session.create({
+        userId: userA._id,
+        agentName: 'Gemini Session with Mistral Default',
+        provider: 'gemini',
+        model: 'mistral-large-latest'
+      });
+
+      let capturedGeminiUrl = null;
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && url.includes('generativelanguage.googleapis.com')) {
+          capturedGeminiUrl = url;
+          return new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: 'Gemini success with default model' }] }, finishReason: 'STOP' }]
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return originalFetch(url, opts);
+      };
+
+      const res17_2 = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+        body: JSON.stringify({
+          sessionId: geminiSessionWithMistralModel._id.toString(),
+          content: 'Test 17.2 prompt'
+          // provider omitted: uses session.provider ('gemini'); model omitted: must NOT send 'mistral-large-latest'
+        })
+      });
+
+      const ok17_2 =
+        res17_2.status === 200 &&
+        capturedGeminiUrl !== null &&
+        capturedGeminiUrl.includes('gemini-1.5-pro:generateContent') && // Adapter default applied
+        !capturedGeminiUrl.includes('mistral');
+
+      // 17.3: Explicit provider switch with a previously selected provider's model
+      // sessionA has provider: 'mistral', model: 'mistral-large-latest'.
+      // Request explicitly selects provider: 'openai' without model.
+      capturedOpenAiPayload = null;
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && url.includes('api.openai.com')) {
+          capturedOpenAiPayload = JSON.parse(opts.body);
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: 'Switched to OpenAI' }, finish_reason: 'stop' }],
+              model: 'gpt-4o'
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return originalFetch(url, opts);
+      };
+
+      const res17_3 = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+        body: JSON.stringify({
+          sessionId: sessionA._id.toString(), // previously mistral session
+          content: 'Test 17.3 prompt',
+          provider: 'openai' // explicit switch to openai, no model specified
+        })
+      });
+
+      const ok17_3 =
+        res17_3.status === 200 &&
+        capturedOpenAiPayload !== null &&
+        capturedOpenAiPayload.model === 'gpt-4o' &&
+        capturedOpenAiPayload.model !== 'mistral-large-latest';
+
+      // 17.4: Explicit compatible model selection
+      capturedOpenAiPayload = null;
+      const res17_4 = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+        body: JSON.stringify({
+          sessionId: sessionA._id.toString(),
+          content: 'Test 17.4 prompt',
+          provider: 'openai',
+          model: 'gpt-4o-mini' // explicitly compatible model
+        })
+      });
+
+      const ok17_4 =
+        res17_4.status === 200 &&
+        capturedOpenAiPayload !== null &&
+        capturedOpenAiPayload.model === 'gpt-4o-mini';
+
+      // 17.5: Explicit cross-provider model rejection
+      // User explicitly supplies a Mistral model for OpenAI provider
+      const countBefore17_5 = await Message.countDocuments({ sessionId: sessionA._id });
+      let fetchCalled17_5 = false;
+      globalThis.fetch = async (url, opts) => {
+        fetchCalled17_5 = true;
+        return originalFetch(url, opts);
+      };
+
+      const res17_5 = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+        body: JSON.stringify({
+          sessionId: sessionA._id.toString(),
+          content: 'Test 17.5 cross-provider model rejection',
+          provider: 'openai',
+          model: 'mistral-large-latest' // Cross-provider model mismatch
+        })
+      });
+      const data17_5 = await res17_5.json();
+      const countAfter17_5 = await Message.countDocuments({ sessionId: sessionA._id });
+
+      const ok17_5 =
+        res17_5.status === 400 &&
+        data17_5.error?.code === 'CONFIG_ERROR' &&
+        !fetchCalled17_5 &&
+        countBefore17_5 === countAfter17_5;
+
+      const allFindings3Ok = ok17_1 && ok17_2 && ok17_3 && ok17_4 && ok17_5;
+
+      recordTest(
+        '17. Provider/Model consistency regression suite (Cross-provider models never sent; defaults applied correctly)',
+        allFindings3Ok,
+        `17.1(OpenAiSession)=${ok17_1}, 17.2(GeminiSession)=${ok17_2}, 17.3(ProviderSwitch)=${ok17_3}, 17.4(ExplicitModel)=${ok17_4}, 17.5(CrossModelRejection)=${ok17_5}`
+      );
+    } catch (err) {
+      recordTest('17. Provider/Model consistency regression suite', false, err.message);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+  } finally {
+    // -------------------------------------------------------------
+    // Teardown & Database Hygiene
+    // -------------------------------------------------------------
+    globalThis.fetch = originalFetch;
+
+    if (userA && userB) {
+      await User.deleteMany({ _id: { $in: [userA._id, userB._id] } });
+      await Session.deleteMany({ userId: { $in: [userA._id, userB._id] } });
+      if (sessionA && sessionB) {
+        await Message.deleteMany({ sessionId: { $in: [sessionA._id, sessionB._id] } });
+      }
+      await ApiKey.deleteMany({ userId: { $in: [userA._id, userB._id] } });
+    }
+
+    await new Promise((resolve) => server.close(resolve));
+    await mongoose.disconnect();
+  }
+
+  console.log('='.repeat(70));
+  console.log(`CHAT BYOK TEST SUMMARY: ${passed} PASSED, ${failed} FAILED (Total: ${passed + failed})`);
+  console.log('='.repeat(70));
+
+  if (failed > 0) {
+    process.exit(1);
+  }
+}
+
+runChatByokTestSuite().catch((err) => {
+  console.error('Unhandled test suite error:', err);
+  process.exit(1);
+});

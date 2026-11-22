@@ -1,15 +1,113 @@
 const VALIDATION_TIMEOUT_MS = 6000;
 
+export const SUPPORTED_PROVIDERS = ['mistral', 'gemini', 'openai', 'anthropic'];
+
+export const PROVIDER_MODEL_PATTERNS = {
+  mistral: [/^mistral/i, /^codestral/i, /^pixtral/i, /^ministral/i, /^open-mistral/i, /^open-mixtral/i],
+  openai: [/^gpt-/i, /^o1/i, /^o3/i, /^chatgpt-/i, /^text-embedding-/i, /^dall-e/i],
+  anthropic: [/^claude/i],
+  gemini: [/^gemini/i, /^models\/gemini/i]
+};
+
+export const MODEL_CATALOGUE = {
+  'mistral-large-latest': { provider: 'mistral', enabled: true, status: 'verified' },
+  'mistral-small-latest': { provider: 'mistral', enabled: false, status: 'provisional' },
+  'codestral-latest': { provider: 'mistral', enabled: false, status: 'provisional' },
+  'gpt-4o': { provider: 'openai', enabled: true, status: 'verified' },
+  'gpt-4o-mini': { provider: 'openai', enabled: false, status: 'provisional' },
+  'o1-preview': { provider: 'openai', enabled: false, status: 'provisional' },
+  'o1-mini': { provider: 'openai', enabled: false, status: 'provisional' },
+  'gemini-4-carbon': { provider: 'gemini', enabled: true, status: 'verified' },
+  'gemini-4-hydrogen': { provider: 'gemini', enabled: false, status: 'provisional' },
+  'gemini-3.8-flash': { provider: 'gemini', enabled: false, status: 'provisional' },
+  'gemini-1.5-pro': { provider: 'gemini', enabled: false, status: 'retired' },
+  'gemini-1.5-flash': { provider: 'gemini', enabled: false, status: 'retired' },
+  'claude-sonnet-5-5': { provider: 'anthropic', enabled: true, status: 'verified' },
+  'claude-haiku-5-5': { provider: 'anthropic', enabled: false, status: 'provisional' },
+  'claude-opus-5-5': { provider: 'anthropic', enabled: false, status: 'provisional' },
+  'claude-3-7-sonnet-20250219': { provider: 'anthropic', enabled: false, status: 'retired' },
+  'claude-3-5-sonnet-20241022': { provider: 'anthropic', enabled: false, status: 'retired' },
+  'claude-3-5-haiku-20241022': { provider: 'anthropic', enabled: false, status: 'retired' },
+  'claude-3-opus-20240229': { provider: 'anthropic', enabled: false, status: 'legacy' }
+};
+
 /**
- * Sanitizes an error message by stripping potential key fragments, headers, or connection strings.
+ * Checks whether a model is currently active, supported, and eligible for configuration.
+ * Only models explicitly marked enabled: true in MODEL_CATALOGUE evaluate to true.
+ *
+ * @param {string} provider - Provider identifier string
+ * @param {string} model - Model identifier string
+ * @returns {boolean} True if model belongs to provider and is enabled
  */
-function sanitizeMessage(msg, rawKey) {
+export function isModelEligible(provider, model) {
+  if (!provider || !model || typeof provider !== 'string' || typeof model !== 'string') return false;
+  const normalizedProvider = provider.toLowerCase().trim();
+  const trimmedModel = model.trim();
+  const entry = MODEL_CATALOGUE[trimmedModel];
+  if (!entry) return false;
+  return entry.provider === normalizedProvider && entry.enabled === true;
+}
+
+/**
+ * Syntactic validation checking if a model string belongs to a provider's pattern family.
+ */
+export function isValidProviderModel(provider, model) {
+  return isModelCompatibleWithProvider(model, provider);
+}
+
+/**
+ * Checks whether a model identifier is known to belong to a specific provider.
+ * Returns false if the model matches known patterns for another provider.
+ *
+ * @param {string} model - Model identifier string
+ * @param {string} provider - Provider identifier string
+ * @returns {boolean} True if model matches provider pattern and no conflicting provider pattern
+ */
+export function isModelCompatibleWithProvider(model, provider) {
+  if (!model || typeof model !== 'string') return false;
+  const trimmed = model.trim();
+  const normalizedProvider = (provider || '').toLowerCase().trim();
+
+  // If the model matches patterns for another known provider, it is NOT compatible
+  for (const [otherProvider, patterns] of Object.entries(PROVIDER_MODEL_PATTERNS)) {
+    if (otherProvider !== normalizedProvider) {
+      if (patterns.some((p) => p.test(trimmed))) {
+        return false;
+      }
+    }
+  }
+
+  // If the model matches patterns for this provider, it is compatible
+  const providerPatterns = PROVIDER_MODEL_PATTERNS[normalizedProvider];
+  if (providerPatterns && providerPatterns.some((p) => p.test(trimmed))) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Sanitizes an error message by stripping potential key fragments, headers, or query parameters.
+ */
+export function sanitizeMessage(msg, rawKey) {
   if (!msg || typeof msg !== 'string') return 'Unknown upstream error';
   let clean = msg;
   if (rawKey && rawKey.length > 5) {
-    clean = clean.replaceAll(rawKey, '[REDACTED_API_KEY]');
+    clean = clean.replaceAll(rawKey.trim(), '[REDACTED_API_KEY]');
   }
-  return clean.replace(/bearer\s+[a-zA-Z0-9_\-\.]+/gi, 'Bearer [REDACTED]');
+  clean = clean.replace(/bearer\s+[a-zA-Z0-9_\-\.]+/gi, 'Bearer [REDACTED]');
+  clean = clean.replace(/x-goog-api-key:\s*[^\s,]+/gi, 'x-goog-api-key: [REDACTED]');
+  clean = clean.replace(/x-api-key:\s*[^\s,]+/gi, 'x-api-key: [REDACTED]');
+  clean = clean.replace(/key=[a-zA-Z0-9_\-\.]+/gi, 'key=[REDACTED]');
+  return clean;
+}
+
+/**
+ * Helper to check if an upstream error message indicates credential expiration.
+ */
+function isExpiredError(message) {
+  if (!message || typeof message !== 'string') return false;
+  return /expired|token_expired|key_expired/i.test(message);
 }
 
 /**
@@ -38,11 +136,16 @@ async function validateMistral(apiKey) {
     }
 
     if (res.status === 401) {
+      const errData = await res.json().catch(() => ({}));
+      const reason = errData?.message || '';
+      const expired = isExpiredError(reason);
       return {
         valid: false,
-        status: 'invalid',
-        code: 'INVALID_KEY',
-        message: 'Invalid Mistral API key. Please check your credentials.'
+        status: expired ? 'expired' : 'invalid',
+        code: expired ? 'KEY_EXPIRED' : 'INVALID_KEY',
+        message: expired
+          ? 'Mistral API key has expired. Please refresh your credentials.'
+          : 'Invalid Mistral API key. Please check your credentials.'
       };
     }
 
@@ -57,10 +160,10 @@ async function validateMistral(apiKey) {
 
     if (res.status === 429) {
       return {
-        valid: true, // Key is valid, but rate limited
+        valid: false,
         status: 'rate_limited',
         code: 'RATE_LIMITED',
-        message: 'Mistral rate limit exceeded. Key is valid but currently throttled.'
+        message: 'Mistral rate limit exceeded. Key is currently throttled.'
       };
     }
 
@@ -91,14 +194,16 @@ async function validateMistral(apiKey) {
 /**
  * Validates a Google Gemini API key against Google Generative Language models endpoint.
  * Zero-cost metadata query.
+ * USES x-goog-api-key HEADER: API key is NEVER placed in URL parameters.
  */
 async function validateGemini(apiKey) {
   try {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey.trim())}`;
+    const url = 'https://generativelanguage.googleapis.com/v1beta/models';
     const res = await fetch(url, {
       method: 'GET',
       headers: {
-        'Content-Type': 'application/json'
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey.trim()
       },
       signal: AbortSignal.timeout(VALIDATION_TIMEOUT_MS)
     });
@@ -114,20 +219,21 @@ async function validateGemini(apiKey) {
       };
     }
 
-    if (res.status === 400 || res.status === 403) {
+    if (res.status === 400 || res.status === 401 || res.status === 403) {
       const errData = await res.json().catch(() => ({}));
       const reason = errData?.error?.message || 'Invalid API key';
+      const expired = isExpiredError(reason);
       return {
         valid: false,
-        status: 'invalid',
-        code: 'INVALID_KEY',
+        status: expired ? 'expired' : 'invalid',
+        code: expired ? 'KEY_EXPIRED' : 'INVALID_KEY',
         message: sanitizeMessage(`Google Gemini verification failed: ${reason}`, apiKey)
       };
     }
 
     if (res.status === 429) {
       return {
-        valid: true,
+        valid: false,
         status: 'rate_limited',
         code: 'RATE_LIMITED',
         message: 'Google Gemini quota or rate limit exceeded.'
@@ -184,20 +290,25 @@ async function validateOpenAI(apiKey) {
     }
 
     if (res.status === 401) {
+      const errData = await res.json().catch(() => ({}));
+      const reason = errData?.error?.message || '';
+      const expired = isExpiredError(reason);
       return {
         valid: false,
-        status: 'invalid',
-        code: 'INVALID_KEY',
-        message: 'Invalid OpenAI API key. Please check your credentials.'
+        status: expired ? 'expired' : 'invalid',
+        code: expired ? 'KEY_EXPIRED' : 'INVALID_KEY',
+        message: expired
+          ? 'OpenAI API key has expired. Please check your account.'
+          : 'Invalid OpenAI API key. Please check your credentials.'
       };
     }
 
     if (res.status === 429) {
       return {
-        valid: true,
+        valid: false,
         status: 'rate_limited',
         code: 'RATE_LIMITED',
-        message: 'OpenAI rate limit or usage quota exceeded. Key is valid.'
+        message: 'OpenAI rate limit or usage quota exceeded.'
       };
     }
 
@@ -252,11 +363,16 @@ async function validateAnthropic(apiKey) {
     }
 
     if (res.status === 401) {
+      const errData = await res.json().catch(() => ({}));
+      const reason = errData?.error?.message || '';
+      const expired = isExpiredError(reason);
       return {
         valid: false,
-        status: 'invalid',
-        code: 'INVALID_KEY',
-        message: 'Invalid Anthropic API key. Authentication failed.'
+        status: expired ? 'expired' : 'invalid',
+        code: expired ? 'KEY_EXPIRED' : 'INVALID_KEY',
+        message: expired
+          ? 'Anthropic API key has expired. Please refresh your credentials.'
+          : 'Invalid Anthropic API key. Authentication failed.'
       };
     }
 
@@ -271,10 +387,10 @@ async function validateAnthropic(apiKey) {
 
     if (res.status === 429) {
       return {
-        valid: true,
+        valid: false,
         status: 'rate_limited',
         code: 'RATE_LIMITED',
-        message: 'Anthropic rate limit exceeded. Key is valid.'
+        message: 'Anthropic rate limit exceeded.'
       };
     }
 

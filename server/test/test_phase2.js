@@ -71,20 +71,28 @@ async function runTests() {
   // Test 2: Session Model Defaults & Schema Validation
   // -------------------------------------------------------------
   try {
-    const dummySession = new Session({});
+    const validOwnerId = new mongoose.Types.ObjectId();
+    const dummySession = new Session({ userId: validOwnerId });
     const validationError = dummySession.validateSync();
     const json = dummySession.toJSON();
 
+    // Verify unowned session fails validation
+    const unownedSession = new Session({});
+    const unownedValidationError = unownedSession.validateSync();
+    const rejectsUnowned = Boolean(unownedValidationError?.errors?.userId);
+
     const ok = !validationError &&
+      rejectsUnowned &&
       dummySession.agentName === 'Data analyst' &&
       dummySession.model === 'mistral-large-latest' &&
       dummySession.createdAt instanceof Date &&
+      dummySession.userId.toString() === validOwnerId.toString() &&
       Boolean(json.id);
 
     recordTest(
       '2. Session Creation & Defaults Validation',
       ok,
-      `agentName=${dummySession.agentName}, model=${dummySession.model}, id=${json.id}`
+      `agentName=${dummySession.agentName}, model=${dummySession.model}, id=${json.id}, rejectsUnowned=${rejectsUnowned}`
     );
   } catch (err) {
     recordTest('2. Session Creation & Defaults Validation', false, err.message);
@@ -346,8 +354,27 @@ async function runTests() {
     const leakError = new Error('Failed to query with Bearer super_secret_mistral_api_key_12345');
     errorHandler(leakError, {}, mockErrorRes, () => {});
 
+    // Test bare provider API key redaction (sk-..., AIzaSy..., mstrl_...)
+    let bareKeyOutput = null;
+    const mockBareKeyRes = {
+      status: () => ({
+        json: (data) => { bareKeyOutput = data; }
+      })
+    };
+    const bareLeakError = new Error(
+      'Upstream error: sk-ant-api03-abcdef1234567890 failed and AIzaSy123456789012345678901234567890123 rejected with mstrl_wjEAP8bT42VxJrTDFfPGykoGy1234567'
+    );
+    errorHandler(bareLeakError, {}, mockBareKeyRes, () => {});
+
+    const bareRedacted =
+      !bareKeyOutput?.error?.message.includes('sk-ant-api03') &&
+      !bareKeyOutput?.error?.message.includes('AIzaSy1234567890') &&
+      !bareKeyOutput?.error?.message.includes('mstrl_wjEAP8bT42Vx') &&
+      bareKeyOutput?.error?.message.includes('[REDACTED_API_KEY]');
+
     const redacted = !sanitizedOutput?.error?.message.includes('super_secret_mistral_api_key_12345') &&
-      sanitizedOutput?.error?.message.includes('Bearer [REDACTED]');
+      sanitizedOutput?.error?.message.includes('Bearer [REDACTED]') &&
+      bareRedacted;
 
     recordTest('12. Error Handler Credential Redaction & Security', redacted, sanitizedOutput?.error?.message);
   } catch (err) {
