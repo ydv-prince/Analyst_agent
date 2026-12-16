@@ -137,6 +137,69 @@ export const api = {
   },
 
   /**
+   * Upload and profile a dataset file for a specific session.
+   */
+  uploadSessionDataset: (id, file) => {
+    if (!id || typeof id !== 'string' || !id.trim()) {
+      const err = new Error('A valid session ID string is required to upload a dataset.');
+      err.code = 'INVALID_SESSION_ID';
+      err.status = 400;
+      return Promise.reject(err);
+    }
+    if (!file || typeof file.name !== 'string' || !file.name.trim()) {
+      const err = new Error('A valid dataset file is required.');
+      err.code = 'INVALID_FILENAME';
+      err.status = 400;
+      return Promise.reject(err);
+    }
+    return request(`/sessions/${encodeURIComponent(id.trim())}/dataset`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Filename': encodeURIComponent(file.name.trim())
+      },
+      body: file
+    });
+  },
+
+  /**
+   * Remove the attached dataset from a specific session.
+   */
+  deleteSessionDataset: (id) => {
+    if (!id || typeof id !== 'string' || !id.trim()) {
+      const err = new Error('A valid session ID string is required to remove a dataset.');
+      err.code = 'INVALID_SESSION_ID';
+      err.status = 400;
+      return Promise.reject(err);
+    }
+    return request(`/sessions/${encodeURIComponent(id.trim())}/dataset`, {
+      method: 'DELETE'
+    });
+  },
+
+  /**
+   * Execute Python code inside the isolated session sandbox.
+   */
+  executeSessionCode: (id, code) => {
+    if (!id || typeof id !== 'string' || !id.trim()) {
+      const err = new Error('A valid session ID string is required to execute code.');
+      err.code = 'INVALID_SESSION_ID';
+      err.status = 400;
+      return Promise.reject(err);
+    }
+    if (typeof code !== 'string' || !code.trim()) {
+      const err = new Error('Python code cannot be empty.');
+      err.code = 'INVALID_CODE';
+      err.status = 400;
+      return Promise.reject(err);
+    }
+    return request(`/sessions/${encodeURIComponent(id.trim())}/execute`, {
+      method: 'POST',
+      body: JSON.stringify({ code })
+    });
+  },
+
+  /**
    * Update session configuration (provider, model, agentName).
    */
   updateSession: (id, data = {}) => {

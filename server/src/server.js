@@ -42,7 +42,7 @@ app.use(
       return callback(new Error(`CORS policy blocked access from origin: ${origin}`));
     },
     methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Filename'],
     credentials: true
   })
 );

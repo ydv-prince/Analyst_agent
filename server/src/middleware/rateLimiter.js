@@ -242,10 +242,70 @@ export function createChatRateLimiter({
   });
 }
 
+/**
+ * User-scoped rate limiter for dataset upload endpoints.
+ */
+export function createUploadRateLimiter({
+  windowMs = 15 * 60 * 1000,
+  maxRequests = 20,
+  minIntervalMs = 0,
+  getTime = () => Date.now(),
+  maxMapSize = MAX_MAP_SIZE
+} = {}) {
+  return createRateLimiter({
+    windowMs,
+    maxRequests,
+    minIntervalMs,
+    getTime,
+    maxMapSize,
+    keyGenerator: (req) => req.user?._id?.toString(),
+    onMissingKey: (req, res) =>
+      res.status(401).json({
+        error: {
+          code: 'UNAUTHORIZED',
+          message: 'Authentication required. Missing user identity.'
+        }
+      }),
+    windowMessage: (retryAfterSeconds) =>
+      `Dataset upload rate limit exceeded. Please try again in ${retryAfterSeconds} second(s).`
+  });
+}
+
+/**
+ * User-scoped rate limiter for sandboxed code execution endpoints.
+ */
+export function createExecuteRateLimiter({
+  windowMs = 5 * 60 * 1000,
+  maxRequests = 15,
+  minIntervalMs = 0,
+  getTime = () => Date.now(),
+  maxMapSize = MAX_MAP_SIZE
+} = {}) {
+  return createRateLimiter({
+    windowMs,
+    maxRequests,
+    minIntervalMs,
+    getTime,
+    maxMapSize,
+    keyGenerator: (req) => req.user?._id?.toString(),
+    onMissingKey: (req, res) =>
+      res.status(401).json({
+        error: {
+          code: 'UNAUTHORIZED',
+          message: 'Authentication required. Missing user identity.'
+        }
+      }),
+    windowMessage: (retryAfterSeconds) =>
+      `Code execution rate limit exceeded. Please try again in ${retryAfterSeconds} second(s).`
+  });
+}
+
 // Export default singleton instances for production routes
 export const rotationRateLimiter = createRotationRateLimiter();
 export const authIpRateLimiter = createAuthIpRateLimiter();
 export const authEmailRateLimiter = createAuthEmailRateLimiter();
 export const chatRateLimiter = createChatRateLimiter();
+export const uploadRateLimiter = createUploadRateLimiter();
+export const executeRateLimiter = createExecuteRateLimiter();
 
 export default rotationRateLimiter;

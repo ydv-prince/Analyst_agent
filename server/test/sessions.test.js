@@ -1085,6 +1085,274 @@ async function runSessionsTestSuite() {
     }
 
     // -------------------------------------------------------------
+    // Test 14e: Dataset Upload, Profiling, Cross-Tenant Isolation & Cascade Cleanup (Phase 6A)
+    // -------------------------------------------------------------
+    let dsSessionId = null;
+    try {
+      const fsPromises = await import('node:fs/promises');
+      const { uploadRateLimiter } = await import('../src/middleware/rateLimiter.js');
+      uploadRateLimiter.reset();
+
+      const createDsRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({ agentName: 'TestTenant_P3 Dataset Session' })
+      });
+      assert.strictEqual(createDsRes.status, 201);
+      const createDsJson = await createDsRes.json();
+      dsSessionId = createDsJson.id || createDsJson._id;
+
+      const csvBody = 'product,units,price\nWidget,10,5.5\nGadget,20,12.5\n';
+      const uploadRes = await fetch(`${baseUrl}/api/sessions/${dsSessionId}/dataset`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'text/csv',
+          'X-Filename': 'sales.csv',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: csvBody
+      });
+      assert.strictEqual(uploadRes.status, 200, 'CSV upload must succeed with 200');
+      const uploadJson = await uploadRes.json();
+      assert.strictEqual(uploadJson.datasetMeta?.originalName, 'sales.csv');
+      assert.strictEqual(uploadJson.datasetMeta?.rowCount, 2);
+      assert.strictEqual(uploadJson.datasetMeta?.columnCount, 3);
+      assert.strictEqual(uploadJson.session?.datasetPath, undefined, 'datasetPath must never leak in API JSON');
+      assert.ok(String(uploadJson.datasetSummary || '').includes('Shape: 2 rows x 3 columns'));
+
+      const dbAfterUpload = await Session.findById(dsSessionId);
+      const firstDiskPath = dbAfterUpload.datasetPath;
+      assert.ok(firstDiskPath, 'datasetPath must be persisted internally');
+      await fsPromises.access(firstDiskPath);
+
+      // Cross-tenant upload and delete rejected with 404
+      const crossUploadRes = await fetch(`${baseUrl}/api/sessions/${dsSessionId}/dataset`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'text/csv',
+          'X-Filename': 'evil.csv',
+          Authorization: `Bearer ${tokenB}`
+        },
+        body: 'a,b\n1,2\n'
+      });
+      assert.strictEqual(crossUploadRes.status, 404);
+      assert.strictEqual((await crossUploadRes.json())?.error?.code, 'SESSION_NOT_FOUND');
+
+      const crossDelDsRes = await fetch(`${baseUrl}/api/sessions/${dsSessionId}/dataset`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${tokenB}` }
+      });
+      assert.strictEqual(crossDelDsRes.status, 404);
+
+      // Disallowed extension rejected with 400 UNSUPPORTED_DATASET_FORMAT
+      const badExtRes = await fetch(`${baseUrl}/api/sessions/${dsSessionId}/dataset`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Filename': 'payload.exe',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: 'a,b\n1,2\n'
+      });
+      assert.strictEqual(badExtRes.status, 400);
+      assert.strictEqual((await badExtRes.json())?.error?.code, 'UNSUPPORTED_DATASET_FORMAT');
+
+      // DELETE /api/sessions/:id/dataset clears metadata and unlinks file
+      const delDsRes = await fetch(`${baseUrl}/api/sessions/${dsSessionId}/dataset`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${tokenA}` }
+      });
+      assert.strictEqual(delDsRes.status, 200);
+      const dbAfterDel = await Session.findById(dsSessionId);
+      assert.strictEqual(dbAfterDel.datasetPath, null);
+      assert.strictEqual(dbAfterDel.datasetSummary, null);
+      assert.strictEqual(dbAfterDel.datasetMeta, null);
+      let fileGone = false;
+      try {
+        await fsPromises.access(firstDiskPath);
+      } catch {
+        fileGone = true;
+      }
+      assert.strictEqual(fileGone, true, 'Dataset file must be removed from disk');
+
+      // Re-upload and delete entire session -> directory removed from disk
+      const reuploadRes = await fetch(`${baseUrl}/api/sessions/${dsSessionId}/dataset`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'text/csv',
+          'X-Filename': 'sales2.csv',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: csvBody
+      });
+      assert.strictEqual(reuploadRes.status, 200);
+      const secondDiskPath = (await Session.findById(dsSessionId)).datasetPath;
+      await fsPromises.access(secondDiskPath);
+
+      const delSessionRes = await fetch(`${baseUrl}/api/sessions/${dsSessionId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${tokenA}` }
+      });
+      assert.strictEqual(delSessionRes.status, 200);
+      let secondFileGone = false;
+      try {
+        await fsPromises.access(secondDiskPath);
+      } catch {
+        secondFileGone = true;
+      }
+      assert.strictEqual(secondFileGone, true, 'Session delete must cascade clean dataset directory');
+      dsSessionId = null;
+
+      recordTest(
+        '14e. Dataset Upload, Profiling, Cross-Tenant Isolation & Cascade Cleanup (Phase 6A)',
+        true,
+        'CSV uploaded/profiled, datasetPath redacted, cross-tenant 404, bad ext 400, cascade cleanup verified'
+      );
+    } catch (err) {
+      recordTest('14e. Dataset Upload, Profiling, Cross-Tenant Isolation & Cascade Cleanup (Phase 6A)', false, err.message);
+    } finally {
+      if (dsSessionId) {
+        const { deleteSessionDatasetDir } = await import('../src/services/datasetStorage.js');
+        await deleteSessionDatasetDir({ userId: userA._id.toString(), sessionId: dsSessionId }).catch(() => {});
+      }
+    }
+
+    // -------------------------------------------------------------
+    // Test 14f: Sandboxed Execution & Artifact Serving Isolation (Phase 6B)
+    // -------------------------------------------------------------
+    let execSessionId = null;
+    const {
+      PNG_MAGIC,
+      _setSandboxProviderForTesting,
+      _resetSandboxProviderForTesting
+    } = await import('../src/services/sandboxRunner.js');
+    const { executeRateLimiter } = await import('../src/middleware/rateLimiter.js');
+    try {
+      executeRateLimiter.reset();
+
+      const createExecRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({ agentName: 'TestTenant_P3 Sandbox Session' })
+      });
+      assert.strictEqual(createExecRes.status, 201);
+      const createExecJson = await createExecRes.json();
+      execSessionId = createExecJson.id || createExecJson._id;
+
+      const samplePng = Buffer.concat([PNG_MAGIC, Buffer.from('phase6b-chart-bytes')]);
+      _setSandboxProviderForTesting({
+        async run({ code }) {
+          return {
+            stdout: `Executed ${code.length} chars\n`,
+            stderr: '',
+            exitCode: 0,
+            timedOut: false,
+            durationMs: 18,
+            rawArtifacts: [{ buffer: samplePng }]
+          };
+        }
+      });
+
+      const execRes = await fetch(`${baseUrl}/api/sessions/${execSessionId}/execute`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({ code: 'print("ok")' })
+      });
+      assert.strictEqual(execRes.status, 200, 'Owner code execution must return 200');
+      const execJson = await execRes.json();
+      assert.ok(execJson.stdout.includes('Executed 11 chars'));
+      assert.strictEqual(execJson.artifacts?.length, 1);
+      const artifactUrl = execJson.artifacts[0].url;
+      assert.ok(artifactUrl.startsWith(`/api/sessions/${execSessionId}/artifacts/`));
+
+      // Owner GET artifact returns 200 image/png with exact bytes
+      const artOwnerRes = await fetch(`${baseUrl}${artifactUrl}`, {
+        headers: { Authorization: `Bearer ${tokenA}` }
+      });
+      assert.strictEqual(artOwnerRes.status, 200);
+      assert.strictEqual(artOwnerRes.headers.get('content-type'), 'image/png');
+      assert.strictEqual(artOwnerRes.headers.get('x-content-type-options'), 'nosniff');
+      const artOwnerBuf = Buffer.from(await artOwnerRes.arrayBuffer());
+      assert.strictEqual(artOwnerBuf.equals(samplePng), true, 'Served PNG bytes must match generated artifact');
+
+      // Cross-tenant execute and artifact fetch rejected with 404
+      const crossExecRes = await fetch(`${baseUrl}/api/sessions/${execSessionId}/execute`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenB}`
+        },
+        body: JSON.stringify({ code: 'print(1)' })
+      });
+      assert.strictEqual(crossExecRes.status, 404);
+      assert.strictEqual((await crossExecRes.json())?.error?.code, 'SESSION_NOT_FOUND');
+
+      const crossArtRes = await fetch(`${baseUrl}${artifactUrl}`, {
+        headers: { Authorization: `Bearer ${tokenB}` }
+      });
+      assert.strictEqual(crossArtRes.status, 404);
+      assert.strictEqual((await crossArtRes.json())?.error?.code, 'SESSION_NOT_FOUND');
+
+      // Invalid artifact filename rejected with 400 INVALID_ARTIFACT_NAME
+      const badSvgRes = await fetch(`${baseUrl}/api/sessions/${execSessionId}/artifacts/bad.svg`, {
+        headers: { Authorization: `Bearer ${tokenA}` }
+      });
+      assert.strictEqual(badSvgRes.status, 400);
+      assert.strictEqual((await badSvgRes.json())?.error?.code, 'INVALID_ARTIFACT_NAME');
+
+      const badTravRes = await fetch(`${baseUrl}/api/sessions/${execSessionId}/artifacts/%2e%2e%2fevil.png`, {
+        headers: { Authorization: `Bearer ${tokenA}` }
+      });
+      assert.strictEqual(badTravRes.status, 400);
+      assert.strictEqual((await badTravRes.json())?.error?.code, 'INVALID_ARTIFACT_NAME');
+
+      // Sandbox unavailable maps to 503 SANDBOX_UNAVAILABLE
+      _setSandboxProviderForTesting({
+        async run() {
+          const err = new Error('Docker daemon offline');
+          err.status = 503;
+          err.code = 'SANDBOX_UNAVAILABLE';
+          throw err;
+        }
+      });
+      const unavailRes = await fetch(`${baseUrl}/api/sessions/${execSessionId}/execute`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({ code: 'print(1)' })
+      });
+      assert.strictEqual(unavailRes.status, 503);
+      assert.strictEqual((await unavailRes.json())?.error?.code, 'SANDBOX_UNAVAILABLE');
+
+      recordTest(
+        '14f. Sandboxed Execution & Artifact Serving Isolation (Phase 6B)',
+        true,
+        'Execute, PNG serving, cross-tenant 404, invalid artifact name 400, and 503 unavailability verified'
+      );
+    } catch (err) {
+      recordTest('14f. Sandboxed Execution & Artifact Serving Isolation (Phase 6B)', false, err.message);
+    } finally {
+      _resetSandboxProviderForTesting();
+      executeRateLimiter.reset();
+      if (execSessionId) {
+        const { deleteSessionDatasetDir } = await import('../src/services/datasetStorage.js');
+        await deleteSessionDatasetDir({ userId: userA._id.toString(), sessionId: execSessionId }).catch(() => {});
+        await Session.findByIdAndDelete(execSessionId).catch(() => {});
+      }
+    }
+
+    // -------------------------------------------------------------
     // Test 15: Cleanup & Multi-Tenant Database Hygiene
     // -------------------------------------------------------------
     try {

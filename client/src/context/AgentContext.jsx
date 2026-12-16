@@ -298,6 +298,36 @@ export function AgentProvider({ children }) {
     }
   }, [currentSession]);
 
+  /**
+   * Uploads and profiles a dataset file for the target session.
+   */
+  const uploadDataset = useCallback(async (sessionId, file) => {
+    setError(null);
+    const targetId = sessionId || currentSession?.id || currentSession?._id;
+    if (!targetId) {
+      throw new Error('No active session for dataset upload.');
+    }
+    const result = await api.uploadSessionDataset(targetId, file);
+    const validated = assertValidSessionPayload(result);
+    setCurrentSession(validated);
+    return result;
+  }, [currentSession]);
+
+  /**
+   * Removes the attached dataset from the target session.
+   */
+  const removeDataset = useCallback(async (sessionId) => {
+    setError(null);
+    const targetId = sessionId || currentSession?.id || currentSession?._id;
+    if (!targetId) {
+      throw new Error('No active session to remove dataset from.');
+    }
+    const result = await api.deleteSessionDataset(targetId);
+    const validated = assertValidSessionPayload(result);
+    setCurrentSession(validated);
+    return result;
+  }, [currentSession]);
+
   const value = {
     currentSession,
     activeProvider,
@@ -317,6 +347,8 @@ export function AgentProvider({ children }) {
     keys,
     refreshKeys,
     configureSession,
+    uploadDataset,
+    removeDataset,
     systemPrompt: SYSTEM_PROMPT
   };
 

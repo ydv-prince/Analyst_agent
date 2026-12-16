@@ -2,6 +2,12 @@ import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { useAgent, SCREENS } from '../context/AgentContext.jsx';
 import { MODEL_CATALOGUE } from '../context/sessionState.js';
 import { MarkdownRenderer } from '../components/MarkdownRenderer.jsx';
+
+const SAFE_ARTIFACT_URL_RE = /^\/api\/sessions\/[0-9a-fA-F]{24}\/artifacts\/[0-9a-fA-F-]+\.png$/i;
+
+function isSafeArtifactUrl(url) {
+  return typeof url === 'string' && SAFE_ARTIFACT_URL_RE.test(url);
+}
 import {
   ArrowBackIcon,
   TrashIcon,
@@ -31,7 +37,9 @@ export function ChatPage() {
     goBack,
     navigateTo,
     keys,
-    configureSession
+    configureSession,
+    uploadDataset,
+    removeDataset
   } = useAgent();
 
   const [inputText, setInputText] = useState('');
@@ -39,6 +47,8 @@ export function ChatPage() {
   const [selectedModel, setSelectedModel] = useState(activeModel || 'mistral-large-latest');
   const [configError, setConfigError] = useState(null);
   const [isConfiguring, setIsConfiguring] = useState(false);
+  const [isUploading, setIsUploading] = useState(false);
+  const [uploadError, setUploadError] = useState(null);
 
   const messagesEndRef = useRef(null);
   const fileInputRef = useRef(null);
@@ -80,11 +90,34 @@ export function ChatPage() {
     scrollToBottom();
   }, [messages, isLoading]);
 
-  const handleFileChange = (e) => {
+  const handleFileChange = async (e) => {
     const file = e.target.files?.[0];
-    if (file) {
+    if (!file) return;
+    e.target.value = '';
+
+    setUploadError(null);
+    setIsUploading(true);
+    try {
+      const sessionId = currentSession?.id || currentSession?._id;
+      await uploadDataset(sessionId, file);
       setInputText(`I've uploaded ${file.name}. Please analyze it.`);
-      e.target.value = '';
+    } catch (err) {
+      setUploadError(err.message || 'Failed to upload dataset.');
+    } finally {
+      setIsUploading(false);
+    }
+  };
+
+  const handleRemoveDataset = async () => {
+    setUploadError(null);
+    setIsUploading(true);
+    try {
+      const sessionId = currentSession?.id || currentSession?._id;
+      await removeDataset(sessionId);
+    } catch (err) {
+      setUploadError(err.message || 'Failed to remove dataset.');
+    } finally {
+      setIsUploading(false);
     }
   };
 
@@ -315,7 +348,22 @@ export function ChatPage() {
                   {isUser ? (
                     <p className="text-sm leading-relaxed whitespace-pre-wrap">{msg.content || msg.text}</p>
                   ) : (
-                    <MarkdownRenderer content={msg.content || msg.text} />
+                    <>
+                      <MarkdownRenderer content={msg.content || msg.text} />
+                      {Array.isArray(msg.attachments) && msg.attachments.some(isSafeArtifactUrl) && (
+                        <div className="mt-3 space-y-2">
+                          {msg.attachments.filter(isSafeArtifactUrl).map((url) => (
+                            <img
+                              key={url}
+                              src={url}
+                              alt="Generated analysis chart"
+                              loading="lazy"
+                              className="max-w-full rounded-xl border border-white/10 bg-black/30"
+                            />
+                          ))}
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
               </div>
@@ -341,47 +389,77 @@ export function ChatPage() {
 
       {/* Input Area */}
       <footer className="bg-surface border-t border-white/5 p-4 sm:p-5">
-        <div className="max-w-4xl mx-auto flex items-center space-x-3">
-          <input
-            type="file"
-            ref={fileInputRef}
-            onChange={handleFileChange}
-            accept=".csv,.json,.xlsx,.parquet"
-            className="hidden"
-            disabled={!canChat}
-          />
+        <div className="max-w-4xl mx-auto space-y-2">
+          {uploadError && (
+            <div className="text-xs text-red-400 bg-red-500/10 border border-red-500/20 rounded-xl px-3 py-2">
+              {uploadError}
+            </div>
+          )}
 
-          <button
-            onClick={() => fileInputRef.current?.click()}
-            disabled={!canChat}
-            className="w-10 h-10 rounded-full bg-white/5 hover:bg-white/10 text-white/70 hover:text-white flex items-center justify-center transition-colors flex-shrink-0 disabled:opacity-30 disabled:cursor-not-allowed"
-            title="Upload Data"
-            aria-label="Upload Data"
-          >
-            <PlusIcon className="w-5 h-5" />
-          </button>
+          {currentSession?.datasetMeta && (
+            <div className="flex items-center justify-between text-xs bg-white/[0.04] border border-white/10 rounded-xl px-3 py-2 text-white/80">
+              <div className="flex items-center space-x-2 truncate">
+                <span className="px-1.5 py-0.5 rounded bg-brand-primary/20 text-brand-primary font-mono text-[10px] uppercase">
+                  {currentSession.datasetMeta.format}
+                </span>
+                <span className="font-medium truncate">{currentSession.datasetMeta.originalName}</span>
+                <span className="text-white/40 font-mono">
+                  {currentSession.datasetMeta.rowCount} rows × {currentSession.datasetMeta.columnCount} cols
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={handleRemoveDataset}
+                disabled={isUploading}
+                className="ml-3 text-[11px] text-white/50 hover:text-red-400 transition-colors disabled:opacity-40"
+              >
+                Remove
+              </button>
+            </div>
+          )}
 
-          <div className="flex-1 relative">
-            <textarea
-              rows={1}
-              value={inputText}
-              onChange={(e) => setInputText(e.target.value)}
-              onKeyDown={handleKeyDown}
-              disabled={!canChat}
-              placeholder="Type a message..."
-              className="w-full bg-white/[0.03] border border-white/10 focus:border-brand-primary/50 text-white placeholder-white/25 rounded-[28px] px-6 py-3.5 text-sm resize-none focus:outline-none transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+          <div className="flex items-center space-x-3">
+            <input
+              type="file"
+              ref={fileInputRef}
+              onChange={handleFileChange}
+              accept=".csv,.json,.xlsx,.parquet"
+              className="hidden"
+              disabled={!canChat || isUploading}
             />
-          </div>
 
-          <button
-            onClick={handleSend}
-            disabled={!canChat || !inputText.trim() || isLoading}
-            className="w-11 h-11 rounded-full bg-gradient-to-r from-brand-primary to-brand-secondary text-white flex items-center justify-center shadow-lg hover:opacity-95 active:scale-95 transition-all disabled:opacity-40 disabled:cursor-not-allowed flex-shrink-0"
-            title="Send Message"
-            aria-label="Send Message"
-          >
-            <ArrowUpIcon className="w-5 h-5" />
-          </button>
+            <button
+              onClick={() => fileInputRef.current?.click()}
+              disabled={!canChat || isUploading}
+              className="w-10 h-10 rounded-full bg-white/5 hover:bg-white/10 text-white/70 hover:text-white flex items-center justify-center transition-colors flex-shrink-0 disabled:opacity-30 disabled:cursor-not-allowed"
+              title="Upload Data"
+              aria-label="Upload Data"
+            >
+              <PlusIcon className="w-5 h-5" />
+            </button>
+
+            <div className="flex-1 relative">
+              <textarea
+                rows={1}
+                value={inputText}
+                onChange={(e) => setInputText(e.target.value)}
+                onKeyDown={handleKeyDown}
+                disabled={!canChat}
+                placeholder="Type a message..."
+                className="w-full bg-white/[0.03] border border-white/10 focus:border-brand-primary/50 text-white placeholder-white/25 rounded-[28px] px-6 py-3.5 text-sm resize-none focus:outline-none transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+              />
+            </div>
+
+            <button
+              onClick={handleSend}
+              disabled={!canChat || !inputText.trim() || isLoading}
+              className="w-11 h-11 rounded-full bg-gradient-to-r from-brand-primary to-brand-secondary text-white flex items-center justify-center shadow-lg hover:opacity-95 active:scale-95 transition-all disabled:opacity-40 disabled:cursor-not-allowed flex-shrink-0"
+              title="Send Message"
+              aria-label="Send Message"
+            >
+              <ArrowUpIcon className="w-5 h-5" />
+            </button>
+          </div>
         </div>
       </footer>
     </div>

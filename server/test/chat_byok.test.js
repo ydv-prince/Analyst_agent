@@ -1823,6 +1823,287 @@ async function runChatByokTestSuite() {
       }
     }
 
+    // -------------------------------------------------------------
+    // Test 23: Attached Dataset Summary Injected into System Prompt (Phase 6A)
+    // -------------------------------------------------------------
+    let datasetChatSession = null;
+    try {
+      datasetChatSession = await Session.create({
+        userId: userA._id,
+        agentName: 'TestChatBYOK_DatasetContext',
+        provider: 'mistral',
+        model: 'mistral-large-latest',
+        datasetSummary: 'File: revenue.csv (CSV)\nShape: 2 rows x 2 columns\nColumns:\n- region (string, nulls=0)\n- amount (number, nulls=0) [min=100, max=250, mean=175]'
+      });
+
+      let capturedSystemMsg = null;
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && url.includes('mistral.ai')) {
+          const parsed = JSON.parse(opts.body);
+          capturedSystemMsg = parsed.messages?.find((m) => m.role === 'system')?.content || '';
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: 'Dataset mean amount is 175.' }, finish_reason: 'stop' }],
+              model: 'mistral-large-latest'
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return originalFetch(url, opts);
+      };
+
+      const res23 = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: datasetChatSession._id.toString(),
+          content: 'What is the mean amount?',
+          provider: 'mistral',
+          model: 'mistral-large-latest'
+        })
+      });
+
+      const ok23 =
+        res23.status === 200 &&
+        typeof capturedSystemMsg === 'string' &&
+        capturedSystemMsg.includes('[ATTACHED DATASET CONTEXT') &&
+        capturedSystemMsg.includes('<dataset_summary>') &&
+        capturedSystemMsg.includes('File: revenue.csv (CSV)') &&
+        capturedSystemMsg.includes('mean=175');
+
+      recordTest(
+        '23. Attached datasetSummary injected into outbound system prompt with untrusted-data framing (Phase 6A)',
+        ok23,
+        `status=${res23.status}, hasContext=${Boolean(capturedSystemMsg?.includes('<dataset_summary>'))}`
+      );
+    } catch (err) {
+      recordTest('23. Attached datasetSummary injected into outbound system prompt (Phase 6A)', false, err.message);
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (datasetChatSession) {
+        await Message.deleteMany({ sessionId: datasetChatSession._id });
+        await Session.findByIdAndDelete(datasetChatSession._id);
+      }
+    }
+
+    // -------------------------------------------------------------
+    // Test 24: Bounded Agent Tool Execution Loop & Attachment Persistence (Phase 6C)
+    // -------------------------------------------------------------
+    let toolSession = null;
+    const {
+      PNG_MAGIC,
+      _setSandboxProviderForTesting,
+      _resetSandboxProviderForTesting
+    } = await import('../src/services/sandboxRunner.js');
+    const { MAX_TOOL_ITERATIONS } = await import('../src/controllers/chatController.js');
+    const { deleteSessionDatasetDir } = await import('../src/services/datasetStorage.js');
+    try {
+      toolSession = await Session.create({
+        userId: userA._id,
+        agentName: 'TestChatBYOK_ToolLoop',
+        provider: 'mistral',
+        model: 'mistral-large-latest'
+      });
+
+      const validPng = Buffer.concat([PNG_MAGIC, Buffer.from('tool-loop-chart')]);
+
+      // 24a: Multi-turn tool execution + artifact attachment persistence
+      let sandboxCalls24a = 0;
+      _setSandboxProviderForTesting({
+        async run({ code }) {
+          sandboxCalls24a++;
+          return {
+            stdout: `42 (${code.trim()})\n`,
+            stderr: '',
+            exitCode: 0,
+            timedOut: false,
+            durationMs: 12,
+            rawArtifacts: [{ buffer: validPng }]
+          };
+        }
+      });
+
+      let mistralTurn24a = 0;
+      let sawObservation24a = false;
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && url.includes('mistral.ai')) {
+          mistralTurn24a++;
+          const parsed = JSON.parse(opts.body);
+          if (mistralTurn24a === 1) {
+            return new Response(
+              JSON.stringify({
+                choices: [{ message: { content: '```python-exec\nprint(42)\n```' }, finish_reason: 'stop' }],
+                model: 'mistral-large-latest'
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          const lastMsg = parsed.messages?.[parsed.messages.length - 1]?.content || '';
+          sawObservation24a = lastMsg.includes('[SANDBOX EXECUTION RESULT') && lastMsg.includes('42 (print(42))');
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: 'Computed answer: 42' }, finish_reason: 'stop' }],
+              model: 'mistral-large-latest'
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return originalFetch(url, opts);
+      };
+
+      const res24a = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: toolSession._id.toString(),
+          content: 'Compute answer and plot chart',
+          provider: 'mistral',
+          model: 'mistral-large-latest'
+        })
+      });
+      const data24a = await res24a.json();
+      const persisted24a = await Message.findById(data24a.id || data24a._id);
+
+      const ok24a =
+        res24a.status === 200 &&
+        sandboxCalls24a === 1 &&
+        mistralTurn24a === 2 &&
+        sawObservation24a &&
+        data24a.content === 'Computed answer: 42' &&
+        Array.isArray(data24a.attachments) &&
+        data24a.attachments.length === 1 &&
+        data24a.attachments[0].startsWith(`/api/sessions/${toolSession._id}/artifacts/`) &&
+        persisted24a?.attachments?.length === 1;
+
+      // 24b: Max-iteration cap (sandbox invoked at most MAX_TOOL_ITERATIONS = 3 times)
+      let sandboxCalls24b = 0;
+      _setSandboxProviderForTesting({
+        async run() {
+          sandboxCalls24b++;
+          return {
+            stdout: 'loop\n',
+            stderr: '',
+            exitCode: 0,
+            timedOut: false,
+            durationMs: 5,
+            rawArtifacts: []
+          };
+        }
+      });
+
+      let mistralTurn24b = 0;
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && url.includes('mistral.ai')) {
+          mistralTurn24b++;
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: '```python-exec\nprint("again")\n```' }, finish_reason: 'stop' }],
+              model: 'mistral-large-latest'
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return originalFetch(url, opts);
+      };
+
+      const res24b = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: toolSession._id.toString(),
+          content: 'Loop bounded test',
+          provider: 'mistral',
+          model: 'mistral-large-latest'
+        })
+      });
+      const ok24b =
+        res24b.status === 200 &&
+        sandboxCalls24b === MAX_TOOL_ITERATIONS &&
+        mistralTurn24b === MAX_TOOL_ITERATIONS + 1;
+
+      // 24c: Graceful fallback when sandbox is unavailable (503 SANDBOX_UNAVAILABLE)
+      _setSandboxProviderForTesting({
+        async run() {
+          const err = new Error('Docker daemon offline');
+          err.status = 503;
+          err.code = 'SANDBOX_UNAVAILABLE';
+          throw err;
+        }
+      });
+
+      let mistralTurn24c = 0;
+      let sawUnavailableObs = false;
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && url.includes('mistral.ai')) {
+          mistralTurn24c++;
+          const parsed = JSON.parse(opts.body);
+          if (mistralTurn24c === 1) {
+            return new Response(
+              JSON.stringify({
+                choices: [{ message: { content: '```python-exec\nprint(1)\n```' }, finish_reason: 'stop' }],
+                model: 'mistral-large-latest'
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          const lastMsg = parsed.messages?.[parsed.messages.length - 1]?.content || '';
+          sawUnavailableObs = lastMsg.includes('Execution unavailable: Docker daemon offline');
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: 'Answered directly without sandbox.' }, finish_reason: 'stop' }],
+              model: 'mistral-large-latest'
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return originalFetch(url, opts);
+      };
+
+      const res24c = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: toolSession._id.toString(),
+          content: 'Fallback when sandbox unavailable',
+          provider: 'mistral',
+          model: 'mistral-large-latest'
+        })
+      });
+      const data24c = await res24c.json();
+      const ok24c =
+        res24c.status === 200 &&
+        sawUnavailableObs &&
+        data24c.content === 'Answered directly without sandbox.';
+
+      recordTest(
+        '24. Bounded agent tool loop executes python-exec, caps iterations, and persists attachments (Phase 6C)',
+        ok24a && ok24b && ok24c,
+        `24a=${ok24a}, 24b=${ok24b} (sb=${sandboxCalls24b}/turns=${mistralTurn24b}), 24c=${ok24c}`
+      );
+    } catch (err) {
+      recordTest('24. Bounded agent tool loop (Phase 6C)', false, err.message);
+    } finally {
+      _resetSandboxProviderForTesting();
+      globalThis.fetch = originalFetch;
+      if (toolSession) {
+        await deleteSessionDatasetDir({ userId: userA._id.toString(), sessionId: toolSession._id.toString() }).catch(() => {});
+        await Message.deleteMany({ sessionId: toolSession._id });
+        await Session.findByIdAndDelete(toolSession._id);
+      }
+    }
+
   } finally {
     // -------------------------------------------------------------
     // Teardown & Database Hygiene

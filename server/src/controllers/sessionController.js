@@ -1,8 +1,18 @@
+import fs from 'node:fs/promises';
 import mongoose from 'mongoose';
 import Session from '../models/Session.js';
 import Message from '../models/Message.js';
 import ApiKey, { SUPPORTED_PROVIDERS } from '../models/ApiKey.js';
 import { isModelCompatibleWithProvider, isModelEligible } from '../services/providerValidation.js';
+import {
+  sanitizeOriginalFilename,
+  validateDatasetBuffer,
+  saveDatasetBuffer,
+  deleteDatasetFile,
+  deleteSessionDatasetDir
+} from '../services/datasetStorage.js';
+import { profileDataset } from '../services/datasetProfiler.js';
+import { executePython, resolveArtifactPath } from '../services/sandboxRunner.js';
 
 /**
  * Validates paired provider and model configuration, compatibility, catalogue eligibility,
@@ -450,6 +460,11 @@ export async function deleteSession(req, res, next) {
     }
 
     const msgResult = await Message.deleteMany({ sessionId: id });
+    try {
+      await deleteSessionDatasetDir({ userId: userId.toString(), sessionId: id });
+    } catch (cleanupErr) {
+      console.error('[SessionController] Failed to clean up session dataset directory:', cleanupErr?.message || cleanupErr);
+    }
 
     return res.status(200).json({
       success: true,
@@ -461,11 +476,323 @@ export async function deleteSession(req, res, next) {
   }
 }
 
+/**
+ * POST /api/sessions/:id/dataset
+ * Uploads, validates, and profiles a dataset file (CSV, TSV, JSON, NDJSON) for a session.
+ * Accepts raw binary/text body with X-Filename header, or JSON { filename, content }.
+ */
+export async function uploadSessionDataset(req, res, next) {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({
+        error: {
+          code: 'INVALID_SESSION_ID',
+          message: 'The provided session ID is not a valid MongoDB ObjectId.'
+        }
+      });
+    }
+
+    const userId = req.user?._id;
+    if (!userId) {
+      return res.status(401).json({
+        error: {
+          code: 'AUTHENTICATION_REQUIRED',
+          message: 'Authentication is required to upload a dataset.'
+        }
+      });
+    }
+
+    const session = await Session.findOne({ _id: id, userId });
+    if (!session) {
+      return res.status(404).json({
+        error: {
+          code: 'SESSION_NOT_FOUND',
+          message: `Session with ID '${id}' was not found.`
+        }
+      });
+    }
+
+    let rawFilename = null;
+    let buffer = null;
+
+    if (Buffer.isBuffer(req.body)) {
+      const headerName = req.headers?.['x-filename'];
+      if (typeof headerName === 'string' && headerName.trim()) {
+        try {
+          rawFilename = decodeURIComponent(headerName.trim());
+        } catch {
+          rawFilename = headerName.trim();
+        }
+      }
+      buffer = req.body;
+    } else if (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) {
+      rawFilename = req.body.filename;
+      if (typeof req.body.content === 'string') {
+        buffer = Buffer.from(req.body.content, 'utf8');
+      }
+    }
+
+    let originalName;
+    let ext;
+    let profile;
+    try {
+      ({ originalName, ext } = sanitizeOriginalFilename(rawFilename));
+      validateDatasetBuffer(buffer);
+      profile = profileDataset({ buffer, ext, originalName });
+    } catch (validationErr) {
+      return res.status(validationErr.status || 400).json({
+        error: {
+          code: validationErr.code || 'INVALID_DATASET',
+          message: validationErr.message
+        }
+      });
+    }
+
+    const previousDatasetPath = session.datasetPath;
+    const saved = await saveDatasetBuffer({
+      userId: userId.toString(),
+      sessionId: id,
+      originalFilename: originalName,
+      buffer
+    });
+
+    session.datasetPath = saved.datasetPath;
+    session.datasetSummary = profile.summary;
+    session.datasetMeta = {
+      originalName: saved.originalName,
+      format: profile.format,
+      sizeBytes: saved.sizeBytes,
+      rowCount: profile.rowCount,
+      columnCount: profile.columnCount,
+      uploadedAt: new Date()
+    };
+    await session.save();
+
+    if (previousDatasetPath && previousDatasetPath !== saved.datasetPath) {
+      await deleteDatasetFile(previousDatasetPath).catch(() => {});
+    }
+
+    return res.status(200).json({
+      session,
+      datasetMeta: session.datasetMeta,
+      datasetSummary: session.datasetSummary
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+/**
+ * DELETE /api/sessions/:id/dataset
+ * Removes the attached dataset file and metadata for a session.
+ */
+export async function deleteSessionDataset(req, res, next) {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({
+        error: {
+          code: 'INVALID_SESSION_ID',
+          message: 'The provided session ID is not a valid MongoDB ObjectId.'
+        }
+      });
+    }
+
+    const userId = req.user?._id;
+    if (!userId) {
+      return res.status(401).json({
+        error: {
+          code: 'AUTHENTICATION_REQUIRED',
+          message: 'Authentication is required to remove a dataset.'
+        }
+      });
+    }
+
+    const session = await Session.findOne({ _id: id, userId });
+    if (!session) {
+      return res.status(404).json({
+        error: {
+          code: 'SESSION_NOT_FOUND',
+          message: `Session with ID '${id}' was not found.`
+        }
+      });
+    }
+
+    if (session.datasetPath) {
+      await deleteDatasetFile(session.datasetPath).catch(() => {});
+    }
+
+    session.datasetPath = null;
+    session.datasetSummary = null;
+    session.datasetMeta = null;
+    await session.save();
+
+    return res.status(200).json({
+      success: true,
+      session
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+/**
+ * POST /api/sessions/:id/execute
+ * Executes Python code inside the session's isolated Docker sandbox.
+ */
+export async function executeSessionCode(req, res, next) {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({
+        error: {
+          code: 'INVALID_SESSION_ID',
+          message: 'The provided session ID is not a valid MongoDB ObjectId.'
+        }
+      });
+    }
+
+    const userId = req.user?._id;
+    if (!userId) {
+      return res.status(401).json({
+        error: {
+          code: 'AUTHENTICATION_REQUIRED',
+          message: 'Authentication is required to execute code.'
+        }
+      });
+    }
+
+    const session = await Session.findOne({ _id: id, userId });
+    if (!session) {
+      return res.status(404).json({
+        error: {
+          code: 'SESSION_NOT_FOUND',
+          message: `Session with ID '${id}' was not found.`
+        }
+      });
+    }
+
+    const { code } = req.body || {};
+    if (typeof code !== 'string' || !code.trim()) {
+      return res.status(400).json({
+        error: {
+          code: 'INVALID_CODE',
+          message: 'Python code must be a non-empty string.'
+        }
+      });
+    }
+
+    try {
+      const result = await executePython({
+        userId: userId.toString(),
+        sessionId: id,
+        code,
+        datasetPath: session.datasetPath || null
+      });
+      return res.status(200).json(result);
+    } catch (execErr) {
+      if (execErr && execErr.status && execErr.code) {
+        return res.status(execErr.status).json({
+          error: {
+            code: execErr.code,
+            message: execErr.message
+          }
+        });
+      }
+      throw execErr;
+    }
+  } catch (error) {
+    return next(error);
+  }
+}
+
+/**
+ * GET /api/sessions/:id/artifacts/:filename
+ * Serves a generated PNG chart artifact strictly scoped to the owning user's session.
+ */
+export async function getSessionArtifact(req, res, next) {
+  try {
+    const { id, filename } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({
+        error: {
+          code: 'INVALID_SESSION_ID',
+          message: 'The provided session ID is not a valid MongoDB ObjectId.'
+        }
+      });
+    }
+
+    const userId = req.user?._id;
+    if (!userId) {
+      return res.status(401).json({
+        error: {
+          code: 'AUTHENTICATION_REQUIRED',
+          message: 'Authentication is required to access artifacts.'
+        }
+      });
+    }
+
+    const session = await Session.findOne({ _id: id, userId });
+    if (!session) {
+      return res.status(404).json({
+        error: {
+          code: 'SESSION_NOT_FOUND',
+          message: `Session with ID '${id}' was not found.`
+        }
+      });
+    }
+
+    let artifactPath;
+    try {
+      artifactPath = resolveArtifactPath({
+        userId: userId.toString(),
+        sessionId: id,
+        filename
+      });
+    } catch (pathErr) {
+      return res.status(pathErr.status || 400).json({
+        error: {
+          code: pathErr.code || 'INVALID_ARTIFACT_NAME',
+          message: pathErr.message
+        }
+      });
+    }
+
+    let fileBuffer;
+    try {
+      fileBuffer = await fs.readFile(artifactPath);
+    } catch (readErr) {
+      if (readErr.code === 'ENOENT') {
+        return res.status(404).json({
+          error: {
+            code: 'ARTIFACT_NOT_FOUND',
+            message: 'The requested chart artifact was not found.'
+          }
+        });
+      }
+      throw readErr;
+    }
+
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Content-Disposition', 'inline');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    return res.status(200).send(fileBuffer);
+  } catch (error) {
+    return next(error);
+  }
+}
+
 export default {
   createSession,
   listSessions,
   getSessionById,
   clearSessionMessages,
   updateSession,
-  deleteSession
+  deleteSession,
+  uploadSessionDataset,
+  deleteSessionDataset,
+  executeSessionCode,
+  getSessionArtifact
 };

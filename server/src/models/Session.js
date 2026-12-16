@@ -42,6 +42,18 @@ const sessionSchema = new mongoose.Schema(
     datasetSummary: {
       type: String,
       default: null
+    },
+    datasetMeta: {
+      type: {
+        originalName: { type: String, required: true },
+        format: { type: String, required: true },
+        sizeBytes: { type: Number, required: true },
+        rowCount: { type: Number, required: true },
+        columnCount: { type: Number, required: true },
+        uploadedAt: { type: Date, default: Date.now }
+      },
+      default: null,
+      _id: false
     }
   },
   {
@@ -49,6 +61,7 @@ const sessionSchema = new mongoose.Schema(
       virtuals: true,
       transform: (doc, ret) => {
         ret.id = ret._id.toString();
+        delete ret.datasetPath;
         return ret;
       }
     }
