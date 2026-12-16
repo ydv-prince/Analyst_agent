@@ -1,6 +1,7 @@
 import express from 'express';
 import { requireDatabase } from '../middleware/dbCheck.js';
-import { requireAuth } from '../middleware/authMiddleware.js';
+import { requireAuth, optionalAuth } from '../middleware/authMiddleware.js';
+import { authIpRateLimiter, authEmailRateLimiter } from '../middleware/rateLimiter.js';
 import {
   register,
   login,
@@ -15,10 +16,10 @@ const router = express.Router();
 router.use(requireDatabase);
 
 // Public Auth Endpoints
-router.post('/register', register);
-router.post('/login', login);
-router.post('/google', googleAuth);
-router.post('/logout', logout);
+router.post('/register', authIpRateLimiter, authEmailRateLimiter, register);
+router.post('/login', authIpRateLimiter, authEmailRateLimiter, login);
+router.post('/google', authIpRateLimiter, googleAuth);
+router.post('/logout', optionalAuth, logout);
 
 // Protected Auth Endpoints
 router.get('/me', requireAuth, getCurrentUser);

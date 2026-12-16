@@ -70,11 +70,16 @@ export async function login(req, res, next) {
   try {
     const { email, password } = req.body || {};
 
-    if (!email || !password) {
+    if (
+      typeof email !== 'string' ||
+      typeof password !== 'string' ||
+      !email.trim() ||
+      !password
+    ) {
       return res.status(400).json({
         error: {
           code: 'MISSING_CREDENTIALS',
-          message: 'Email and password are required.'
+          message: 'Valid email and password strings are required.'
         }
       });
     }
@@ -130,18 +135,28 @@ export async function googleAuth(req, res, next) {
       });
     }
 
+    const googleClientId = process.env.GOOGLE_CLIENT_ID?.trim();
+    if (!googleClientId) {
+      return res.status(503).json({
+        error: {
+          code: 'GOOGLE_AUTH_UNAVAILABLE',
+          message: 'Google authentication is not configured.'
+        }
+      });
+    }
+
     let payload;
     try {
       const ticket = await googleClient.verifyIdToken({
         idToken: credential,
-        audience: process.env.GOOGLE_CLIENT_ID || undefined
+        audience: googleClientId
       });
       payload = ticket.getPayload();
     } catch (verifyErr) {
       return res.status(401).json({
         error: {
           code: 'INVALID_GOOGLE_TOKEN',
-          message: `Google token verification failed: ${verifyErr.message}`
+          message: 'Google token verification failed.'
         }
       });
     }
@@ -223,14 +238,23 @@ export async function googleAuth(req, res, next) {
 
 /**
  * POST /api/auth/logout
- * Clears authentication cookie.
+ * Revokes all previously issued JWTs for the authenticated user (if any) by
+ * incrementing tokenVersion, then clears the authentication cookie.
+ * Note: revocation applies to every session/device of the user ("sign out everywhere").
  */
-export async function logout(req, res) {
-  clearAuthCookie(res);
-  return res.status(200).json({
-    success: true,
-    message: 'Logged out successfully.'
-  });
+export async function logout(req, res, next) {
+  try {
+    if (req.user?._id) {
+      await User.updateOne({ _id: req.user._id }, { $inc: { tokenVersion: 1 } });
+    }
+    clearAuthCookie(res);
+    return res.status(200).json({
+      success: true,
+      message: 'Logged out successfully.'
+    });
+  } catch (error) {
+    next(error);
+  }
 }
 
 /**

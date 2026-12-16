@@ -1,7 +1,7 @@
 import jwt from 'jsonwebtoken';
 
 export const DEV_FALLBACK_JWT_SECRET = 'analyst_agent_jwt_default_dev_secret_key_2026';
-export const JWT_EXPIRES_IN = '7d';
+export const DEFAULT_JWT_TTL_SECONDS = 24 * 60 * 60; // 1 day
 export const MIN_JWT_SECRET_BYTES = 32;
 
 /**
@@ -64,16 +64,40 @@ export function assertJwtConfig() {
 }
 
 /**
- * Signs a JWT for a user entity.
+ * Resolves the JWT / auth cookie lifetime in seconds.
+ * Reads JWT_TTL_SECONDS when it is a positive integer; otherwise uses DEFAULT_JWT_TTL_SECONDS.
+ */
+export function getJwtTtlSeconds() {
+  const raw = process.env.JWT_TTL_SECONDS;
+  if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+    const parsed = Number(String(raw).trim());
+    if (Number.isInteger(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+  return DEFAULT_JWT_TTL_SECONDS;
+}
+
+/**
+ * Returns the token version embedded in a decoded JWT payload.
+ * Legacy tokens issued before token versioning carry no `tv` claim and are treated as version 0.
+ */
+export function getTokenVersionClaim(decoded) {
+  return Number.isInteger(decoded?.tv) ? decoded.tv : 0;
+}
+
+/**
+ * Signs a JWT for a user entity, embedding the user's current token version.
  */
 export function generateToken(user) {
   return jwt.sign(
     {
       id: user._id.toString(),
-      email: user.email
+      email: user.email,
+      tv: Number.isInteger(user.tokenVersion) ? user.tokenVersion : 0
     },
     getJwtSecret(),
-    { expiresIn: JWT_EXPIRES_IN }
+    { expiresIn: getJwtTtlSeconds() }
   );
 }
 
@@ -92,8 +116,8 @@ export function setAuthCookie(res, token) {
   res.cookie('token', token, {
     httpOnly: true,
     secure: isProduction,
-    sameSite: isProduction ? 'none' : 'lax',
-    maxAge: 7 * 24 * 60 * 60 * 1000 // 7 days
+    sameSite: 'lax',
+    maxAge: getJwtTtlSeconds() * 1000 // Matches JWT lifetime
   });
 }
 
@@ -105,6 +129,6 @@ export function clearAuthCookie(res) {
   res.clearCookie('token', {
     httpOnly: true,
     secure: isProduction,
-    sameSite: isProduction ? 'none' : 'lax'
+    sameSite: 'lax'
   });
 }

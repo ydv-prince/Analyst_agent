@@ -7,8 +7,13 @@
     "client": "npm --prefix client run dev",
     "server": "npm --prefix server run dev",
     "build": "npm --prefix client run build",
-    "test:server": "node server/test/test_phase2.js && node server/test/auth.test.js && node server/test/keys.test.js && node server/test/sessions.test.js && node server/test/adapters.test.js && node server/test/chat_byok.test.js",
-    "test:client": "node client/test_phase3.js && node client/test_phase4.js",
-    "test": "node server/test/test_phase2.js && node server/test/auth.test.js && node server/test/keys.test.js && node server/test/sessions.test.js && node server/test/adapters.test.js && node server/test/chat_byok.test.js && node client/test_phase3.js && node client/test_phase4.js"
+    "test:server": "node scripts/run-tests.mjs --server",
+    "test:client": "node scripts/run-tests.mjs --client",
+    "test:offline": "node scripts/run-tests.mjs --offline",
+    "test:vitest": "vitest run",
+    "test": "node scripts/run-tests.mjs"
+  },
+  "devDependencies": {
+    "vitest": "^5.1.2"
   }
 }

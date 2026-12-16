@@ -8,6 +8,7 @@ export {
 export {
   BaseAdapter,
   normalizeFinishReason,
+  validateProviderOptions,
   SUPPORTED_PROVIDER_OPTIONS,
   SECURITY_SENSITIVE_KEYS
 } from './BaseAdapter.js';

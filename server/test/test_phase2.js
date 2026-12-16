@@ -84,7 +84,8 @@ async function runTests() {
     const ok = !validationError &&
       rejectsUnowned &&
       dummySession.agentName === 'Data analyst' &&
-      dummySession.model === 'mistral-large-latest' &&
+      dummySession.provider === null &&
+      dummySession.model === null &&
       dummySession.createdAt instanceof Date &&
       dummySession.userId.toString() === validOwnerId.toString() &&
       Boolean(json.id);
@@ -92,7 +93,7 @@ async function runTests() {
     recordTest(
       '2. Session Creation & Defaults Validation',
       ok,
-      `agentName=${dummySession.agentName}, model=${dummySession.model}, id=${json.id}, rejectsUnowned=${rejectsUnowned}`
+      `agentName=${dummySession.agentName}, provider=${dummySession.provider}, model=${dummySession.model}, id=${json.id}, rejectsUnowned=${rejectsUnowned}`
     );
   } catch (err) {
     recordTest('2. Session Creation & Defaults Validation', false, err.message);
@@ -398,12 +399,191 @@ async function runTests() {
 
     await new Promise((resolve) => testServer.close(resolve));
 
-    const healthOk = healthRes.status === 200 && healthJson.status === 'ok';
+    const healthOk =
+      healthRes.status === 200 &&
+      healthJson.status === 'ok' &&
+      healthJson.providers?.mode === 'byok' &&
+      Array.isArray(healthJson.providers?.supported) &&
+      healthJson.providers.supported.includes('mistral') &&
+      healthJson.mistral === undefined;
     const notFoundOk = notFoundRes.status === 404 && notFoundJson?.error?.code === 'ROUTE_NOT_FOUND';
 
     recordTest('13. HTTP Server Wire Transport & Health Check (/api/health)', healthOk && notFoundOk, `healthStatus=${healthRes.status}, 404Status=${notFoundRes.status}`);
   } catch (err) {
     recordTest('13. HTTP Server Wire Transport & Health Check', false, err.message);
+  }
+
+  // -------------------------------------------------------------
+  // Test 14: CORS Preflight Allows PATCH and Authorization (B1)
+  // -------------------------------------------------------------
+  try {
+    const testServer = await new Promise((resolve) => {
+      const s = app.listen(0, () => resolve(s));
+    });
+    const port = testServer.address().port;
+
+    const preflightRes = await fetch(`http://127.0.0.1:${port}/api/sessions/123`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'http://localhost:5173',
+        'Access-Control-Request-Method': 'PATCH',
+        'Access-Control-Request-Headers': 'Content-Type, Authorization'
+      }
+    });
+
+    await new Promise((resolve) => testServer.close(resolve));
+
+    const allowMethods = (preflightRes.headers.get('access-control-allow-methods') || '').toUpperCase();
+    const allowHeaders = (preflightRes.headers.get('access-control-allow-headers') || '').toLowerCase();
+    const statusOk = preflightRes.status === 204 || preflightRes.status === 200;
+    const methodsOk = allowMethods.includes('PATCH');
+    const headersOk = allowHeaders.includes('authorization');
+
+    recordTest(
+      '14. CORS Preflight Allows PATCH & Authorization Header (B1)',
+      statusOk && methodsOk && headersOk,
+      `status=${preflightRes.status}, allowMethods="${allowMethods}", allowHeaders="${allowHeaders}"`
+    );
+  } catch (err) {
+    recordTest('14. CORS Preflight Allows PATCH & Authorization Header (B1)', false, err.message);
+  }
+
+  // -------------------------------------------------------------
+  // Test 15: Security Headers & CSRF Origin Protection (S7)
+  // -------------------------------------------------------------
+  try {
+    const { securityHeaders } = await import('../src/middleware/securityHeaders.js');
+    const testServer = await new Promise((resolve) => {
+      const s = app.listen(0, () => resolve(s));
+    });
+    const port = testServer.address().port;
+
+    try {
+      const healthRes = await fetch(`http://127.0.0.1:${port}/api/health`);
+      const headersOk =
+        healthRes.headers.get('x-content-type-options') === 'nosniff' &&
+        healthRes.headers.get('x-frame-options') === 'SAMEORIGIN' &&
+        healthRes.headers.get('referrer-policy') === 'no-referrer' &&
+        healthRes.headers.get('cross-origin-opener-policy') === 'same-origin' &&
+        String(healthRes.headers.get('content-security-policy') || '').includes("frame-ancestors 'self'") &&
+        healthRes.headers.get('x-powered-by') === null;
+
+      // Verify HSTS header in production mode
+      const prevEnv = process.env.NODE_ENV;
+      let hstsHeader = null;
+      try {
+        process.env.NODE_ENV = 'production';
+        const mockProdRes = {
+          setHeader(k, v) {
+            if (k.toLowerCase() === 'strict-transport-security') hstsHeader = v;
+          }
+        };
+        securityHeaders({}, mockProdRes, () => {});
+      } finally {
+        if (prevEnv !== undefined) {
+          process.env.NODE_ENV = prevEnv;
+        } else {
+          delete process.env.NODE_ENV;
+        }
+      }
+      const hstsOk = Boolean(hstsHeader && hstsHeader.includes('max-age=31536000'));
+
+      // CSRF blocks untrusted Origin
+      const evilOriginRes = await fetch(`http://127.0.0.1:${port}/api/auth/logout`, {
+        method: 'POST',
+        headers: { Origin: 'https://evil.example' }
+      });
+      const evilOriginJson = await evilOriginRes.json();
+
+      // CSRF blocks cross-site Sec-Fetch-Site
+      const crossSiteRes = await fetch(`http://127.0.0.1:${port}/api/auth/logout`, {
+        method: 'POST',
+        headers: { 'Sec-Fetch-Site': 'cross-site' }
+      });
+      const crossSiteJson = await crossSiteRes.json();
+
+      // CSRF blocks untrusted Referer when cookie is present without Origin
+      const evilRefererRes = await fetch(`http://127.0.0.1:${port}/api/auth/logout`, {
+        method: 'POST',
+        headers: {
+          Cookie: 'token=abc',
+          Referer: 'https://evil.example/pwn'
+        }
+      });
+      const evilRefererJson = await evilRefererRes.json();
+
+      // CSRF allows trusted local origin
+      const allowedRes = await fetch(`http://127.0.0.1:${port}/api/auth/logout`, {
+        method: 'POST',
+        headers: { Origin: 'http://localhost:5173' }
+      });
+
+      const csrfOk =
+        evilOriginRes.status === 403 &&
+        evilOriginJson?.error?.code === 'CSRF_ORIGIN_MISMATCH' &&
+        crossSiteRes.status === 403 &&
+        crossSiteJson?.error?.code === 'CSRF_ORIGIN_MISMATCH' &&
+        evilRefererRes.status === 403 &&
+        evilRefererJson?.error?.code === 'CSRF_ORIGIN_MISMATCH' &&
+        allowedRes.status !== 403;
+
+      recordTest(
+        '15. Security Headers & CSRF Origin Protection (S7)',
+        headersOk && hstsOk && csrfOk,
+        `headersOk=${headersOk}, hstsOk=${hstsOk}, csrfOk=${csrfOk}, allowedStatus=${allowedRes.status}`
+      );
+    } finally {
+      await new Promise((resolve) => testServer.close(resolve));
+    }
+  } catch (err) {
+    recordTest('15. Security Headers & CSRF Origin Protection (S7)', false, err.message);
+  }
+
+  // -------------------------------------------------------------
+  // Test 16: chatService Provider/Model Resolution Unit Tests (A8)
+  // -------------------------------------------------------------
+  try {
+    const { resolveProvider, resolveModel } = await import('../src/services/chatService.js');
+
+    const pExplicit = resolveProvider({ body: { provider: ' OpenAI ' }, session: { provider: 'mistral' } });
+    const pFallback = resolveProvider({ body: {}, session: { provider: 'anthropic' } });
+    const pMissing = resolveProvider({ body: {}, session: { provider: null } });
+    const pUnsupported = resolveProvider({ body: { provider: 'cohere' }, session: {} });
+
+    const mExplicit = resolveModel({
+      body: { model: 'gpt-4o-mini' },
+      session: { provider: 'openai', model: 'gpt-4o' },
+      selectedProvider: 'openai'
+    });
+    const mCrossMismatch = resolveModel({
+      body: { model: 'mistral-large-latest' },
+      session: { provider: 'openai' },
+      selectedProvider: 'openai'
+    });
+    const mIncompSessionIgnored = resolveModel({
+      body: {},
+      session: { provider: 'openai', model: 'mistral-large-latest' },
+      selectedProvider: 'openai'
+    });
+    const mCompatSessionReused = resolveModel({
+      body: {},
+      session: { provider: 'openai', model: 'gpt-4o' },
+      selectedProvider: 'openai'
+    });
+
+    const ok =
+      pExplicit.provider === 'openai' &&
+      pFallback.provider === 'anthropic' &&
+      pMissing.error?.code === 'MISSING_PROVIDER' &&
+      pUnsupported.error?.code === 'UNSUPPORTED_PROVIDER' &&
+      mExplicit.model === 'gpt-4o-mini' &&
+      mCrossMismatch.error?.code === 'CONFIG_ERROR' &&
+      mIncompSessionIgnored.model === undefined &&
+      mCompatSessionReused.model === 'gpt-4o';
+
+    recordTest('16. chatService Provider/Model Resolution Unit Tests (A8)', ok, `pExplicit=${pExplicit.provider}, mCompat=${mCompatSessionReused.model}`);
+  } catch (err) {
+    recordTest('16. chatService Provider/Model Resolution Unit Tests (A8)', false, err.message);
   }
 
   console.log('='.repeat(70));

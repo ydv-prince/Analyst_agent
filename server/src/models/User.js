@@ -34,6 +34,12 @@ const userSchema = new mongoose.Schema(
       sparse: true,
       index: true
     },
+    // Incremented to revoke every previously issued JWT for this user (logout / security events)
+    tokenVersion: {
+      type: Number,
+      default: 0,
+      min: 0
+    },
     preferences: {
       defaultProvider: {
         type: String,
@@ -72,6 +78,7 @@ userSchema.statics.hashPassword = async function (password) {
 userSchema.methods.toJSON = function () {
   const obj = this.toObject();
   delete obj.passwordHash;
+  delete obj.tokenVersion;
   delete obj.__v;
   return obj;
 };

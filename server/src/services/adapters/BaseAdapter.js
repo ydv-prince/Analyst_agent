@@ -89,6 +89,96 @@ export function normalizeFinishReason(reason) {
 }
 
 /**
+ * Validates provider-specific options against the certified allowlist for the target provider.
+ * Rejects non-plain objects, security-sensitive overrides, cross-provider namespaces, and unknown keys.
+ *
+ * @param {string} provider - Normalized provider identifier
+ * @param {*} providerOptions - Raw providerOptions payload
+ * @returns {Object} Validated provider-specific options object
+ */
+export function validateProviderOptions(provider, providerOptions) {
+  const normalizedProvider = typeof provider === 'string' ? provider.toLowerCase().trim() : '';
+  const validatedProviderOptions = {};
+
+  if (providerOptions === undefined || providerOptions === null) {
+    return validatedProviderOptions;
+  }
+
+  if (!isPlainObject(providerOptions)) {
+    throw InferenceError.configError(
+      `providerOptions for provider '${normalizedProvider}' must be a plain object.`,
+      normalizedProvider
+    );
+  }
+
+  const topKeys = Object.keys(providerOptions);
+  if (topKeys.length === 0) {
+    return validatedProviderOptions;
+  }
+
+  for (const topKey of topKeys) {
+    const lowerKey = topKey.toLowerCase().trim();
+    if (SECURITY_SENSITIVE_KEYS.includes(lowerKey)) {
+      throw InferenceError.configError(
+        `Security-sensitive parameter '${topKey}' cannot be specified via providerOptions.`,
+        normalizedProvider
+      );
+    }
+    if (lowerKey !== normalizedProvider) {
+      if (['mistral', 'openai', 'anthropic', 'gemini'].includes(lowerKey)) {
+        throw InferenceError.configError(
+          `Cross-provider options for '${topKey}' cannot be used with adapter '${normalizedProvider}'.`,
+          normalizedProvider
+        );
+      }
+      throw InferenceError.configError(
+        `providerOptions must be namespaced under '${normalizedProvider}'. Unexpected key '${topKey}'.`,
+        normalizedProvider
+      );
+    }
+
+    const rawOptions = providerOptions[topKey];
+    if (!isPlainObject(rawOptions)) {
+      throw InferenceError.configError(
+        `providerOptions.${topKey} must be a plain object.`,
+        normalizedProvider
+      );
+    }
+
+    const supported = SUPPORTED_PROVIDER_OPTIONS[normalizedProvider] || {};
+    const supportedKeys = Object.keys(supported);
+    const nestedKeys = Object.keys(rawOptions);
+
+    for (const optKey of nestedKeys) {
+      const lowerOptKey = optKey.toLowerCase().trim();
+      if (SECURITY_SENSITIVE_KEYS.includes(lowerOptKey)) {
+        throw InferenceError.configError(
+          `Security-sensitive parameter '${optKey}' cannot be specified via providerOptions.`,
+          normalizedProvider
+        );
+      }
+      if (!supportedKeys.includes(optKey)) {
+        throw InferenceError.configError(
+          `Unsupported provider option '${optKey}' for provider '${normalizedProvider}'. Supported options: ${supportedKeys.join(', ')}.`,
+          normalizedProvider
+        );
+      }
+      const validator = supported[optKey];
+      const optVal = rawOptions[optKey];
+      if (!validator(optVal)) {
+        throw InferenceError.configError(
+          `Invalid value for provider option '${optKey}' on provider '${normalizedProvider}'.`,
+          normalizedProvider
+        );
+      }
+      validatedProviderOptions[optKey] = optVal;
+    }
+  }
+
+  return validatedProviderOptions;
+}
+
+/**
  * Abstract Base Class for multi-provider inference adapters.
  * Implements deterministic parameter validation, credential verification,
  * request pre-processing, full lifecycle execution, and safe metadata construction.
@@ -174,77 +264,7 @@ export class BaseAdapter {
     }
 
     // 2. Validate providerOptions if provided (P32-R01 & Hardening)
-    let validatedProviderOptions = {};
-    if (request.providerOptions !== undefined && request.providerOptions !== null) {
-      if (!isPlainObject(request.providerOptions)) {
-        throw InferenceError.configError(
-          `providerOptions for provider '${this.provider}' must be a plain object.`,
-          this.provider
-        );
-      }
-
-      const topKeys = Object.keys(request.providerOptions);
-      if (topKeys.length > 0) {
-        for (const topKey of topKeys) {
-          const lowerKey = topKey.toLowerCase().trim();
-          if (SECURITY_SENSITIVE_KEYS.includes(lowerKey)) {
-            throw InferenceError.configError(
-              `Security-sensitive parameter '${topKey}' cannot be specified via providerOptions.`,
-              this.provider
-            );
-          }
-          if (lowerKey !== this.provider) {
-            if (['mistral', 'openai', 'anthropic', 'gemini'].includes(lowerKey)) {
-              throw InferenceError.configError(
-                `Cross-provider options for '${topKey}' cannot be used with adapter '${this.provider}'.`,
-                this.provider
-              );
-            }
-            throw InferenceError.configError(
-              `providerOptions must be namespaced under '${this.provider}'. Unexpected key '${topKey}'.`,
-              this.provider
-            );
-          }
-
-          const rawOptions = request.providerOptions[topKey];
-          if (!isPlainObject(rawOptions)) {
-            throw InferenceError.configError(
-              `providerOptions.${topKey} must be a plain object.`,
-              this.provider
-            );
-          }
-
-          const supported = SUPPORTED_PROVIDER_OPTIONS[this.provider] || {};
-          const supportedKeys = Object.keys(supported);
-          const nestedKeys = Object.keys(rawOptions);
-
-          for (const optKey of nestedKeys) {
-            const lowerOptKey = optKey.toLowerCase().trim();
-            if (SECURITY_SENSITIVE_KEYS.includes(lowerOptKey)) {
-              throw InferenceError.configError(
-                `Security-sensitive parameter '${optKey}' cannot be specified via providerOptions.`,
-                this.provider
-              );
-            }
-            if (!supportedKeys.includes(optKey)) {
-              throw InferenceError.configError(
-                `Unsupported provider option '${optKey}' for provider '${this.provider}'. Supported options: ${supportedKeys.join(', ')}.`,
-                this.provider
-              );
-            }
-            const validator = supported[optKey];
-            const optVal = rawOptions[optKey];
-            if (!validator(optVal)) {
-              throw InferenceError.configError(
-                `Invalid value for provider option '${optKey}' on provider '${this.provider}'.`,
-                this.provider
-              );
-            }
-            validatedProviderOptions[optKey] = optVal;
-          }
-        }
-      }
-    }
+    const validatedProviderOptions = validateProviderOptions(this.provider, request.providerOptions);
 
     // 3. Resolve model
     const resolvedModel = this.resolveModel(request);

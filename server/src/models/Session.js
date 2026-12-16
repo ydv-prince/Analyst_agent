@@ -24,7 +24,7 @@ const sessionSchema = new mongoose.Schema(
     },
     model: {
       type: String,
-      default: 'mistral-large-latest',
+      default: null,
       trim: true
     },
     createdAt: {

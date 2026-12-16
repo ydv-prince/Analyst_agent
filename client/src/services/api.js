@@ -64,9 +64,21 @@ export const api = {
   getHealth: () => request('/health'),
 
   /**
-   * List all sessions belonging to the authenticated user
+   * List sessions belonging to the authenticated user (supports optional { page, limit } pagination).
    */
-  listSessions: () => request('/sessions'),
+  listSessions: (params = {}) => {
+    const query = new URLSearchParams();
+    if (params && typeof params === 'object') {
+      if (params.page !== undefined && params.page !== null) {
+        query.set('page', String(params.page));
+      }
+      if (params.limit !== undefined && params.limit !== null) {
+        query.set('limit', String(params.limit));
+      }
+    }
+    const qs = query.toString();
+    return request(qs ? `/sessions?${qs}` : '/sessions');
+  },
 
   /**
    * Create a new analysis session using the backend contract.
@@ -105,6 +117,21 @@ export const api = {
       return Promise.reject(err);
     }
     return request(`/sessions/${encodeURIComponent(id.trim())}/messages`, {
+      method: 'DELETE'
+    });
+  },
+
+  /**
+   * Delete a session and its associated messages by ID.
+   */
+  deleteSession: (id) => {
+    if (!id || typeof id !== 'string' || !id.trim()) {
+      const err = new Error('A valid session ID string is required to delete a session.');
+      err.code = 'INVALID_SESSION_ID';
+      err.status = 400;
+      return Promise.reject(err);
+    }
+    return request(`/sessions/${encodeURIComponent(id.trim())}`, {
       method: 'DELETE'
     });
   },

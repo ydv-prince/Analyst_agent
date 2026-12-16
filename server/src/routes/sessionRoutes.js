@@ -6,7 +6,8 @@ import {
   listSessions,
   getSessionById,
   clearSessionMessages,
-  updateSession
+  updateSession,
+  deleteSession
 } from '../controllers/sessionController.js';
 
 const router = express.Router();
@@ -26,6 +27,9 @@ router.get('/:id', getSessionById);
 
 // PATCH /api/sessions/:id - Update session configuration (provider, model, agentName)
 router.patch('/:id', updateSession);
+
+// DELETE /api/sessions/:id - Delete a session and cascade delete its messages
+router.delete('/:id', deleteSession);
 
 // DELETE /api/sessions/:id/messages - Clear conversation history for a session
 router.delete('/:id/messages', clearSessionMessages);

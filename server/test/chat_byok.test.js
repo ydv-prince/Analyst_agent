@@ -1293,6 +1293,536 @@ async function runChatByokTestSuite() {
       globalThis.fetch = originalFetch;
     }
 
+    // -------------------------------------------------------------
+    // Test 18: Guard Error-Bubble Message Persistence Failure (B8)
+    // -------------------------------------------------------------
+    const originalMessageCreate = Message.create.bind(Message);
+    try {
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && url.includes('mistral.ai')) {
+          return new Response(
+            JSON.stringify({ message: 'Invalid API key provided' }),
+            { status: 401, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return originalFetch(url, opts);
+      };
+
+      Message.create = async (doc, ...rest) => {
+        if (doc && doc.isError === true) {
+          throw new Error('Simulated DB write failure for error bubble');
+        }
+        return originalMessageCreate(doc, ...rest);
+      };
+
+      const res18 = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: sessionA._id.toString(),
+          content: 'Test 18 guarded error bubble persistence',
+          provider: 'mistral',
+          model: 'mistral-large-latest'
+        })
+      });
+
+      const data18 = await res18.json();
+      const ok18 =
+        res18.status === 401 &&
+        data18.error?.code === 'AUTH_FAILED' &&
+        typeof data18.error?.message === 'string' &&
+        data18.error.message.length > 0 &&
+        data18.message === null;
+
+      recordTest(
+        '18. Error-bubble persistence failure does not mask upstream inference error (B8)',
+        ok18,
+        `Status=${res18.status}, Code=${data18.error?.code}, message=${String(data18.message)}`
+      );
+    } catch (err) {
+      recordTest('18. Error-bubble persistence failure does not mask upstream inference error (B8)', false, err.message);
+    } finally {
+      Message.create = originalMessageCreate;
+      globalThis.fetch = originalFetch;
+    }
+
+    // -------------------------------------------------------------
+    // Test 19: Pre-Persistence providerOptions Validation (S3)
+    // -------------------------------------------------------------
+    try {
+      let fetchCalled19 = false;
+      globalThis.fetch = async (url, opts) => {
+        fetchCalled19 = true;
+        return originalFetch(url, opts);
+      };
+
+      const countBefore19 = await Message.countDocuments({ sessionId: sessionA._id });
+      const invalidPayloads = [
+        {
+          sessionId: sessionA._id.toString(),
+          content: 'Test 19a security-sensitive key',
+          provider: 'openai',
+          model: 'gpt-4o',
+          providerOptions: { openai: { apiKey: 'hack' } }
+        },
+        {
+          sessionId: sessionA._id.toString(),
+          content: 'Test 19b cross-provider namespace',
+          provider: 'openai',
+          model: 'gpt-4o',
+          providerOptions: { mistral: { safe_prompt: true } }
+        },
+        {
+          sessionId: sessionA._id.toString(),
+          content: 'Test 19c unknown option',
+          provider: 'openai',
+          model: 'gpt-4o',
+          providerOptions: { openai: { bogusOption: 1 } }
+        }
+      ];
+
+      let allRejectedCleanly = true;
+      for (const payload of invalidPayloads) {
+        const res19 = await originalFetch(`${baseUrl}/api/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${tokenA}`
+          },
+          body: JSON.stringify(payload)
+        });
+        const data19 = await res19.json();
+        if (res19.status !== 400 || data19.error?.code !== 'CONFIG_ERROR') {
+          allRejectedCleanly = false;
+        }
+      }
+
+      const countAfter19 = await Message.countDocuments({ sessionId: sessionA._id });
+      const ok19 = allRejectedCleanly && !fetchCalled19 && countBefore19 === countAfter19;
+
+      recordTest(
+        '19. Pre-persistence providerOptions validation prevents orphaned messages (S3)',
+        ok19,
+        `allRejectedCleanly=${allRejectedCleanly}, fetchCalled=${fetchCalled19}, msgsBefore=${countBefore19}, msgsAfter=${countAfter19}`
+      );
+    } catch (err) {
+      recordTest('19. Pre-persistence providerOptions validation (S3)', false, err.message);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // -------------------------------------------------------------
+    // Test 20: Chat Endpoint Rate Limiting & Bounded Map Eviction (S2)
+    // -------------------------------------------------------------
+    const { createChatRateLimiter, chatRateLimiter } = await import('../src/middleware/rateLimiter.js');
+    try {
+      function createMockRes() {
+        return {
+          statusCode: null,
+          body: null,
+          headers: {},
+          setHeader(k, v) { this.headers[k.toLowerCase()] = v; },
+          status(s) { this.statusCode = s; return this; },
+          json(b) { this.body = b; return this; }
+        };
+      }
+
+      let simTime = 500000;
+      const unitChatLimiter = createChatRateLimiter({
+        windowMs: 60000,
+        maxRequests: 2,
+        maxMapSize: 3,
+        getTime: () => simTime
+      });
+
+      const u1 = new mongoose.Types.ObjectId();
+      const u2 = new mongoose.Types.ObjectId();
+      let u1Pass1 = false;
+      let u1Pass2 = false;
+      unitChatLimiter({ user: { _id: u1 } }, createMockRes(), () => { u1Pass1 = true; });
+      unitChatLimiter({ user: { _id: u1 } }, createMockRes(), () => { u1Pass2 = true; });
+      const u1Blocked = createMockRes();
+      let u1Pass3 = false;
+      unitChatLimiter({ user: { _id: u1 } }, u1Blocked, () => { u1Pass3 = true; });
+
+      let u2Pass = false;
+      unitChatLimiter({ user: { _id: u2 } }, createMockRes(), () => { u2Pass = true; });
+
+      const unauthRes = createMockRes();
+      let unauthPass = false;
+      unitChatLimiter({ user: null }, unauthRes, () => { unauthPass = true; });
+
+      // Exceed maxMapSize (3) across 5 distinct users
+      for (let i = 0; i < 3; i++) {
+        unitChatLimiter({ user: { _id: new mongoose.Types.ObjectId() } }, createMockRes(), () => {});
+      }
+
+      const unitOk =
+        u1Pass1 &&
+        u1Pass2 &&
+        !u1Pass3 &&
+        u1Blocked.statusCode === 429 &&
+        u1Blocked.body?.error?.code === 'TOO_MANY_REQUESTS' &&
+        parseInt(u1Blocked.headers['retry-after'], 10) >= 1 &&
+        u2Pass &&
+        !unauthPass &&
+        unauthRes.statusCode === 401 &&
+        unitChatLimiter.store.size <= 3;
+
+      // Wire test: seed chatRateLimiter.store for userA and confirm 429 before fetch
+      let fetchCalled20 = false;
+      globalThis.fetch = async (url, opts) => {
+        fetchCalled20 = true;
+        return originalFetch(url, opts);
+      };
+
+      const now = Date.now();
+      chatRateLimiter.store.set(userA._id.toString(), {
+        lastRequestTime: now,
+        timestamps: Array.from({ length: chatRateLimiter.maxRequests }, () => now)
+      });
+
+      const res20 = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: sessionA._id.toString(),
+          content: 'Test 20 rate limited chat message',
+          provider: 'mistral',
+          model: 'mistral-large-latest'
+        })
+      });
+      const data20 = await res20.json();
+
+      const wireOk =
+        res20.status === 429 &&
+        data20.error?.code === 'TOO_MANY_REQUESTS' &&
+        parseInt(res20.headers.get('retry-after'), 10) >= 1 &&
+        !fetchCalled20;
+
+      recordTest(
+        '20. Chat endpoint rate limiting & bounded Map eviction (S2)',
+        unitOk && wireOk,
+        `unitOk=${unitOk}, wireOk=${wireOk}, status=${res20.status}, storeSize=${unitChatLimiter.store.size}`
+      );
+    } catch (err) {
+      recordTest('20. Chat endpoint rate limiting & bounded Map eviction (S2)', false, err.message);
+    } finally {
+      chatRateLimiter.reset();
+      globalThis.fetch = originalFetch;
+    }
+
+    // -------------------------------------------------------------
+    // Test 21: Bounded Chat History Window (B3)
+    // -------------------------------------------------------------
+    const {
+      selectBoundedHistory,
+      _setHistoryConfigForTesting,
+      _resetHistoryConfigForTesting,
+      _getInFlightSessionsForTesting,
+      _clearInFlightSessionsForTesting
+    } = await import('../src/controllers/chatController.js');
+
+    let historyTestSession = null;
+    try {
+      // Unit tests for selectBoundedHistory
+      const sampleMsgs = [
+        { role: 'user', content: 'u1' },
+        { role: 'assistant', content: 'a1' },
+        { role: 'user', content: 'u2' },
+        { role: 'assistant', content: 'a2' },
+        { role: 'user', content: 'u3' }
+      ];
+
+      const byCount = selectBoundedHistory(sampleMsgs, { maxMessages: 3, maxChars: 1000 });
+      // Last 3 are [u2, a2, u3] -> starts with user
+      const countOk =
+        byCount.length === 3 &&
+        byCount[0].content === 'u2' &&
+        byCount[2].content === 'u3';
+
+      const withOrphanAssistant = selectBoundedHistory(
+        [
+          { role: 'user', content: 'u1' },
+          { role: 'assistant', content: 'a1' },
+          { role: 'user', content: 'u2' }
+        ],
+        { maxMessages: 2, maxChars: 1000 }
+      );
+      // Last 2 are [a1, u2] -> drops leading orphaned assistant a1 -> [u2]
+      const orphanDropOk =
+        withOrphanAssistant.length === 1 &&
+        withOrphanAssistant[0].role === 'user' &&
+        withOrphanAssistant[0].content === 'u2';
+
+      const byChars = selectBoundedHistory(
+        [
+          { role: 'user', content: '1234567890' },
+          { role: 'assistant', content: '1234567890' },
+          { role: 'user', content: 'newest-prompt-exceeds-budget-alone' }
+        ],
+        { maxMessages: 10, maxChars: 15 }
+      );
+      // Always keeps newest prompt even if > maxChars, stops before older ones
+      const charsOk =
+        byChars.length === 1 &&
+        byChars[0].content === 'newest-prompt-exceeds-budget-alone';
+
+      // Wire test against /api/chat/completions
+      historyTestSession = await Session.create({
+        userId: userA._id,
+        agentName: 'TestChatBYOK_HistoryWindow',
+        provider: 'mistral',
+        model: 'mistral-large-latest'
+      });
+
+      const t0 = Date.now() - 10000;
+      await Message.create([
+        { sessionId: historyTestSession._id, role: 'user', content: 'Hist_U1', timestamp: new Date(t0 + 100), isError: false },
+        { sessionId: historyTestSession._id, role: 'assistant', content: 'Hist_A1', timestamp: new Date(t0 + 200), isError: false },
+        { sessionId: historyTestSession._id, role: 'assistant', content: 'Error: Hist_Err1', timestamp: new Date(t0 + 250), isError: true },
+        { sessionId: historyTestSession._id, role: 'user', content: 'Hist_U2', timestamp: new Date(t0 + 300), isError: false },
+        { sessionId: historyTestSession._id, role: 'assistant', content: 'Hist_A2', timestamp: new Date(t0 + 400), isError: false },
+        { sessionId: historyTestSession._id, role: 'assistant', content: 'Error: Hist_Err2', timestamp: new Date(t0 + 450), isError: true },
+        { sessionId: historyTestSession._id, role: 'user', content: 'Hist_U3', timestamp: new Date(t0 + 500), isError: false }
+      ]);
+
+      _setHistoryConfigForTesting({ maxMessages: 3, maxChars: 10000 });
+
+      let capturedWireMessages = null;
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && url.includes('mistral.ai')) {
+          const parsed = JSON.parse(opts.body);
+          capturedWireMessages = parsed.messages;
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: 'Bounded history response' }, finish_reason: 'stop' }],
+              model: 'mistral-large-latest'
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return originalFetch(url, opts);
+      };
+
+      const res21 = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: historyTestSession._id.toString(),
+          content: 'Hist_Newest_U4',
+          provider: 'mistral',
+          model: 'mistral-large-latest'
+        })
+      });
+
+      const nonSystemMsgs = (capturedWireMessages || []).filter((m) => m.role !== 'system');
+      const contents = nonSystemMsgs.map((m) => m.content);
+      const wireOk =
+        res21.status === 200 &&
+        nonSystemMsgs.length <= 3 &&
+        nonSystemMsgs[0]?.role === 'user' &&
+        contents[contents.length - 1] === 'Hist_Newest_U4' &&
+        !contents.some((c) => c.includes('Hist_Err')) &&
+        !contents.includes('Hist_U1') &&
+        !contents.includes('Hist_A1') &&
+        !contents.includes('Hist_U2');
+
+      recordTest(
+        '21. Bounded chat history window caps messages/chars and excludes error bubbles (B3)',
+        countOk && orphanDropOk && charsOk && wireOk,
+        `countOk=${countOk}, orphanDropOk=${orphanDropOk}, charsOk=${charsOk}, wireOk=${wireOk}, sent=${JSON.stringify(contents)}`
+      );
+    } catch (err) {
+      recordTest('21. Bounded chat history window (B3)', false, err.message);
+    } finally {
+      _resetHistoryConfigForTesting();
+      globalThis.fetch = originalFetch;
+      if (historyTestSession) {
+        await Message.deleteMany({ sessionId: historyTestSession._id });
+        await Session.findByIdAndDelete(historyTestSession._id);
+      }
+    }
+
+    // -------------------------------------------------------------
+    // Test 22: Per-Session Concurrency Lock (B4)
+    // -------------------------------------------------------------
+    let otherSessionA = null;
+    try {
+      otherSessionA = await Session.create({
+        userId: userA._id,
+        agentName: 'TestChatBYOK_ConcurrentOther',
+        provider: 'mistral',
+        model: 'mistral-large-latest'
+      });
+
+      let releaseBarrier = null;
+      let notifyInFlight = null;
+      const inFlightReached = new Promise((resolve) => { notifyInFlight = resolve; });
+      const barrierPromise = new Promise((resolve) => { releaseBarrier = resolve; });
+
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && url.includes('mistral.ai')) {
+          const parsed = JSON.parse(opts.body);
+          const lastText = parsed.messages?.[parsed.messages.length - 1]?.content || '';
+
+          if (lastText === 'LockReq1') {
+            notifyInFlight();
+            await barrierPromise;
+            return new Response(
+              JSON.stringify({
+                choices: [{ message: { content: 'LockReq1 done' }, finish_reason: 'stop' }],
+                model: 'mistral-large-latest'
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+
+          if (lastText === 'LockErrorReq') {
+            return new Response(
+              JSON.stringify({ message: 'Upstream failure during lock test' }),
+              { status: 401, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: `OK:${lastText}` }, finish_reason: 'stop' }],
+              model: 'mistral-large-latest'
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return originalFetch(url, opts);
+      };
+
+      const msgCountBeforeLock = await Message.countDocuments({ sessionId: sessionA._id });
+
+      // Start Request 1 on sessionA (pauses at fetch barrier)
+      const req1Promise = originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: sessionA._id.toString(),
+          content: 'LockReq1',
+          provider: 'mistral',
+          model: 'mistral-large-latest'
+        })
+      });
+
+      await inFlightReached;
+      const countWhileInFlight = await Message.countDocuments({ sessionId: sessionA._id });
+
+      // Fire Request 2 on SAME sessionA while Request 1 is in flight -> 409 SESSION_IN_FLIGHT
+      const res2Concurrent = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: sessionA._id.toString(),
+          content: 'LockReq2_Blocked',
+          provider: 'mistral',
+          model: 'mistral-large-latest'
+        })
+      });
+      const data2Concurrent = await res2Concurrent.json();
+      const countAfterBlocked = await Message.countDocuments({ sessionId: sessionA._id });
+
+      // Fire Request 3 on DIFFERENT session (otherSessionA) -> 200 OK (no cross-session blocking)
+      const res3OtherSession = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: otherSessionA._id.toString(),
+          content: 'OtherSessionReq3',
+          provider: 'mistral',
+          model: 'mistral-large-latest'
+        })
+      });
+
+      // Release Request 1
+      releaseBarrier();
+      const res1Final = await req1Promise;
+
+      const lockClearedAfterSuccess = _getInFlightSessionsForTesting().size === 0;
+
+      // Subsequent Request 4 on sessionA succeeds after lock release
+      const res4AfterRelease = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: sessionA._id.toString(),
+          content: 'LockReq4_AfterRelease',
+          provider: 'mistral',
+          model: 'mistral-large-latest'
+        })
+      });
+
+      // Request 5 triggers upstream error -> lock still releases in finally
+      const res5Error = await originalFetch(`${baseUrl}/api/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          sessionId: sessionA._id.toString(),
+          content: 'LockErrorReq',
+          provider: 'mistral',
+          model: 'mistral-large-latest'
+        })
+      });
+
+      const lockClearedAfterError = _getInFlightSessionsForTesting().size === 0;
+
+      const lockOk =
+        countWhileInFlight === msgCountBeforeLock + 1 &&
+        res2Concurrent.status === 409 &&
+        data2Concurrent.error?.code === 'SESSION_IN_FLIGHT' &&
+        countAfterBlocked === countWhileInFlight &&
+        res3OtherSession.status === 200 &&
+        res1Final.status === 200 &&
+        lockClearedAfterSuccess &&
+        res4AfterRelease.status === 200 &&
+        res5Error.status === 401 &&
+        lockClearedAfterError;
+
+      recordTest(
+        '22. Per-session concurrency lock prevents overlapping sends and always releases (B4)',
+        lockOk,
+        `req2=${res2Concurrent.status}/${data2Concurrent.error?.code}, other=${res3OtherSession.status}, req1=${res1Final.status}, req4=${res4AfterRelease.status}, req5=${res5Error.status}, sizeAfterErr=${_getInFlightSessionsForTesting().size}`
+      );
+    } catch (err) {
+      recordTest('22. Per-session concurrency lock (B4)', false, err.message);
+    } finally {
+      _clearInFlightSessionsForTesting();
+      globalThis.fetch = originalFetch;
+      if (otherSessionA) {
+        await Message.deleteMany({ sessionId: otherSessionA._id });
+        await Session.findByIdAndDelete(otherSessionA._id);
+      }
+    }
+
   } finally {
     // -------------------------------------------------------------
     // Teardown & Database Hygiene

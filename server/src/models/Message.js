@@ -41,8 +41,8 @@ const messageSchema = new mongoose.Schema(
   }
 );
 
-// Index for chronological retrieval per session
-messageSchema.index({ sessionId: 1, timestamp: 1 });
+// Index for deterministic chronological retrieval per session
+messageSchema.index({ sessionId: 1, timestamp: 1, _id: 1 });
 
 export const Message = mongoose.model('Message', messageSchema);
 export default Message;

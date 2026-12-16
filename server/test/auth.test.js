@@ -261,6 +261,10 @@ async function runAuthTests() {
       const localUserEmail = `google_link_${Date.now()}@test.io`;
       const linkedUserEmail = `google_already_linked_${Date.now()}@test.io`;
       const linkedGoogleSub = `sub_linked_${Date.now()}`;
+      const originalGoogleClientId = process.env.GOOGLE_CLIENT_ID;
+      const testGoogleClientId = 'test-google-client-id.apps.googleusercontent.com';
+      process.env.GOOGLE_CLIENT_ID = testGoogleClientId;
+      let verifyCalls = 0;
 
       try {
         // Create existing local user
@@ -280,7 +284,12 @@ async function runAuthTests() {
         });
 
         // Configure mock verifyIdToken
-        OAuth2Client.prototype.verifyIdToken = async function ({ idToken }) {
+        OAuth2Client.prototype.verifyIdToken = async function ({ idToken, audience }) {
+          verifyCalls++;
+          assert.strictEqual(audience, testGoogleClientId, 'verifyIdToken must receive configured GOOGLE_CLIENT_ID as audience');
+          if (idToken === 'token_leak_error') {
+            throw new Error('Internal JWT signature detail XYZ_LEAK');
+          }
           if (idToken === 'token_verified_local_match') {
             return {
               getPayload: () => ({
@@ -378,11 +387,55 @@ async function runAuthTests() {
         assert.strictEqual(checkLinkedEmail.email, linkedUserEmail, 'Database email must not be overwritten by unverified claim');
         assert.strictEqual(checkLinkedEmail.displayName, 'Linked Google User', 'DisplayName must not be overwritten');
 
+        // Subtest 6: S4 - Google token verification error does not leak internal details
+        const leakRes = await fetch(googleAuthUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ credential: 'token_leak_error' })
+        });
+        assert.strictEqual(leakRes.status, 401, 'Invalid Google token must return 401');
+        const leakData = await leakRes.json();
+        assert.strictEqual(leakData.error?.code, 'INVALID_GOOGLE_TOKEN');
+        assert.strictEqual(
+          String(leakData.error?.message || '').includes('XYZ_LEAK'),
+          false,
+          'Google verification error must not leak internal verifyErr.message'
+        );
+
+        // Subtest 7: S6 - Unset or whitespace GOOGLE_CLIENT_ID fails closed (503) without invoking verifyIdToken
+        const callsBeforeUnset = verifyCalls;
+        delete process.env.GOOGLE_CLIENT_ID;
+        const unsetClientRes = await fetch(googleAuthUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ credential: 'token_verified_local_match' })
+        });
+        assert.strictEqual(unsetClientRes.status, 503, 'Missing GOOGLE_CLIENT_ID must fail closed with 503');
+        const unsetClientData = await unsetClientRes.json();
+        assert.strictEqual(unsetClientData.error?.code, 'GOOGLE_AUTH_UNAVAILABLE');
+        assert.strictEqual(verifyCalls, callsBeforeUnset, 'verifyIdToken must not be invoked when GOOGLE_CLIENT_ID is unset');
+
+        process.env.GOOGLE_CLIENT_ID = '   ';
+        const whitespaceClientRes = await fetch(googleAuthUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ credential: 'token_verified_local_match' })
+        });
+        assert.strictEqual(whitespaceClientRes.status, 503, 'Whitespace GOOGLE_CLIENT_ID must fail closed with 503');
+        const whitespaceClientData = await whitespaceClientRes.json();
+        assert.strictEqual(whitespaceClientData.error?.code, 'GOOGLE_AUTH_UNAVAILABLE');
+        assert.strictEqual(verifyCalls, callsBeforeUnset, 'verifyIdToken must not be invoked when GOOGLE_CLIENT_ID is whitespace-only');
+
         // Cleanup test users
         await User.deleteMany({ _id: { $in: [localUser._id, linkedUser._id] } });
 
-        recordTest('8. Google OAuth Account-Linking Security (SEC-01: Verified Email Enforcement & Sub Auth)', true);
+        recordTest('8. Google OAuth Account-Linking Security (SEC-01: Verified Email Enforcement, Fail-Closed Audience & Safe Errors)', true);
       } finally {
+        if (originalGoogleClientId !== undefined) {
+          process.env.GOOGLE_CLIENT_ID = originalGoogleClientId;
+        } else {
+          delete process.env.GOOGLE_CLIENT_ID;
+        }
         OAuth2Client.prototype.verifyIdToken = originalVerify;
         await new Promise((resolve) => server.close(resolve));
       }
@@ -579,6 +632,314 @@ async function runAuthTests() {
       const exists = await User.findById(createdUserId);
       assert.strictEqual(exists, null, 'Test user must be purged after tests');
       recordTest('10. Test User Cleanup & Database Hygiene', true);
+    }
+
+    // 11. Login Input Type Validation (B10: Reject Non-String Email/Password with 400)
+    try {
+      const http = await import('node:http');
+      const { default: app } = await import('../src/server.js');
+      const server = http.createServer(app);
+      await new Promise((resolve) => server.listen(0, resolve));
+      const port = server.address().port;
+      const loginUrl = `http://localhost:${port}/api/auth/login`;
+
+      try {
+        const malformedPayloads = [
+          { email: { $ne: null }, password: 'Password123!' },
+          { email: 123, password: 'Password123!' },
+          { email: ['a@b.com'], password: 'Password123!' },
+          { email: 'valid@example.com', password: { $ne: '' } }
+        ];
+
+        for (const payload of malformedPayloads) {
+          const res = await fetch(loginUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+          assert.strictEqual(res.status, 400, `Expected 400 for payload ${JSON.stringify(payload)}, got ${res.status}`);
+          const data = await res.json();
+          assert.strictEqual(data.error?.code, 'MISSING_CREDENTIALS');
+        }
+
+        recordTest('11. Login Non-String Input Rejection (B10: 400 MISSING_CREDENTIALS)', true);
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+    } catch (err) {
+      recordTest('11. Login Non-String Input Rejection (B10)', false, err.message);
+    }
+
+    // 12. Auth Rate Limiting (S1) & SameSite=Lax Production Cookie (S7)
+    try {
+      const {
+        createAuthIpRateLimiter,
+        createAuthEmailRateLimiter,
+        authIpRateLimiter,
+        authEmailRateLimiter
+      } = await import('../src/middleware/rateLimiter.js');
+      const { setAuthCookie } = await import('../src/utils/token.js');
+
+      function createMockRes() {
+        return {
+          statusCode: null,
+          body: null,
+          headers: {},
+          setHeader(k, v) { this.headers[k.toLowerCase()] = v; },
+          status(s) { this.statusCode = s; return this; },
+          json(b) { this.body = b; return this; }
+        };
+      }
+
+      // Unit test IP limiter
+      let simTime = 100000;
+      const ipLimiter = createAuthIpRateLimiter({
+        windowMs: 60000,
+        maxRequests: 2,
+        getTime: () => simTime
+      });
+      let ipPass1 = false;
+      let ipPass2 = false;
+      ipLimiter({ ip: '10.0.0.1' }, createMockRes(), () => { ipPass1 = true; });
+      ipLimiter({ ip: '10.0.0.1' }, createMockRes(), () => { ipPass2 = true; });
+      const ipBlockedRes = createMockRes();
+      let ipPass3 = false;
+      ipLimiter({ ip: '10.0.0.1' }, ipBlockedRes, () => { ipPass3 = true; });
+      assert.strictEqual(ipPass1 && ipPass2, true, 'First 2 IP attempts must pass');
+      assert.strictEqual(ipPass3, false, '3rd IP attempt must be blocked');
+      assert.strictEqual(ipBlockedRes.statusCode, 429);
+      assert.strictEqual(ipBlockedRes.body?.error?.code, 'TOO_MANY_REQUESTS');
+      assert.ok(parseInt(ipBlockedRes.headers['retry-after'], 10) >= 1, 'IP limiter must set Retry-After');
+
+      simTime += 61000;
+      let ipPassAfterWindow = false;
+      ipLimiter({ ip: '10.0.0.1' }, createMockRes(), () => { ipPassAfterWindow = true; });
+      assert.strictEqual(ipPassAfterWindow, true, 'IP limiter must reset after window expires');
+
+      // Unit test Email limiter (case-insensitive & non-string pass-through)
+      const emailLimiter = createAuthEmailRateLimiter({
+        windowMs: 60000,
+        maxRequests: 2,
+        getTime: () => simTime
+      });
+      let emailPass1 = false;
+      let emailPass2 = false;
+      emailLimiter({ body: { email: 'Target@Example.COM' } }, createMockRes(), () => { emailPass1 = true; });
+      emailLimiter({ body: { email: ' target@example.com ' } }, createMockRes(), () => { emailPass2 = true; });
+      const emailBlockedRes = createMockRes();
+      let emailPass3 = false;
+      emailLimiter({ body: { email: 'TARGET@example.com' } }, emailBlockedRes, () => { emailPass3 = true; });
+      assert.strictEqual(emailPass1 && emailPass2, true, 'First 2 email attempts must pass');
+      assert.strictEqual(emailPass3, false, '3rd case-insensitive email attempt must be blocked');
+      assert.strictEqual(emailBlockedRes.statusCode, 429);
+      assert.strictEqual(emailBlockedRes.body?.error?.code, 'TOO_MANY_REQUESTS');
+      assert.ok(parseInt(emailBlockedRes.headers['retry-after'], 10) >= 1, 'Email limiter must set Retry-After');
+
+      let nonStringPassed = false;
+      emailLimiter({ body: { email: { $ne: null } } }, createMockRes(), () => { nonStringPassed = true; });
+      assert.strictEqual(nonStringPassed, true, 'Non-string email must pass through to controller 400 validation');
+
+      // Wire test: 11 login attempts on fresh email -> 10x 401, 11th -> 429
+      authIpRateLimiter.reset();
+      authEmailRateLimiter.reset();
+
+      const http = await import('node:http');
+      const { default: app } = await import('../src/server.js');
+      const server = http.createServer(app);
+      await new Promise((resolve) => server.listen(0, resolve));
+      const port = server.address().port;
+      const loginUrl = `http://localhost:${port}/api/auth/login`;
+      const probeEmail = `ratelimit_${Date.now()}@example.com`;
+
+      try {
+        for (let i = 0; i < 10; i++) {
+          const res = await fetch(loginUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: probeEmail, password: 'WrongPassword123!' })
+          });
+          assert.strictEqual(res.status, 401, `Attempt ${i + 1} must reach controller and return 401`);
+        }
+
+        const res11 = await fetch(loginUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: probeEmail, password: 'WrongPassword123!' })
+        });
+        assert.strictEqual(res11.status, 429, '11th login attempt for same email must return 429');
+        const data11 = await res11.json();
+        assert.strictEqual(data11.error?.code, 'TOO_MANY_REQUESTS');
+        assert.ok(parseInt(res11.headers.get('retry-after'), 10) >= 1, 'Wire 429 must include Retry-After');
+      } finally {
+        authIpRateLimiter.reset();
+        authEmailRateLimiter.reset();
+        await new Promise((resolve) => server.close(resolve));
+      }
+
+      // Verify SameSite=Lax & Secure=true in production cookie
+      const prevNodeEnv = process.env.NODE_ENV;
+      let cookieOpts = null;
+      try {
+        process.env.NODE_ENV = 'production';
+        const mockCookieRes = {
+          cookie(name, val, opts) {
+            cookieOpts = opts;
+          }
+        };
+        setAuthCookie(mockCookieRes, 'dummy.jwt.token');
+      } finally {
+        if (prevNodeEnv !== undefined) {
+          process.env.NODE_ENV = prevNodeEnv;
+        } else {
+          delete process.env.NODE_ENV;
+        }
+      }
+      assert.strictEqual(cookieOpts?.sameSite, 'lax', 'Same-origin production cookie must use sameSite=lax');
+      assert.strictEqual(cookieOpts?.secure, true, 'Production cookie must set secure=true');
+      assert.strictEqual(cookieOpts?.httpOnly, true, 'Auth cookie must set httpOnly=true');
+
+      recordTest('12. Auth Rate Limiting (S1) & SameSite=Lax Production Cookie (S7)', true);
+    } catch (err) {
+      recordTest('12. Auth Rate Limiting (S1) & SameSite=Lax Production Cookie (S7)', false, err.message);
+    }
+
+    // 13. JWT Revocation via tokenVersion on Logout & Configurable TTL (S5)
+    try {
+      const jwtLib = (await import('jsonwebtoken')).default;
+      const {
+        generateToken: genToken,
+        getJwtTtlSeconds,
+        DEFAULT_JWT_TTL_SECONDS,
+        setAuthCookie: setCookie
+      } = await import('../src/utils/token.js');
+      const { authIpRateLimiter, authEmailRateLimiter } = await import('../src/middleware/rateLimiter.js');
+      authIpRateLimiter.reset();
+      authEmailRateLimiter.reset();
+
+      // A. TTL defaults & env override
+      const prevTtl = process.env.JWT_TTL_SECONDS;
+      let ttlOk = false;
+      try {
+        delete process.env.JWT_TTL_SECONDS;
+        assert.strictEqual(getJwtTtlSeconds(), DEFAULT_JWT_TTL_SECONDS);
+        assert.strictEqual(DEFAULT_JWT_TTL_SECONDS, 86400, 'Default TTL must be 1 day');
+
+        const ttlUser = { _id: new mongoose.Types.ObjectId(), email: 'ttl@example.com', tokenVersion: 0 };
+        const defTok = jwtLib.decode(genToken(ttlUser));
+        assert.strictEqual(defTok.exp - defTok.iat, 86400, 'Default JWT lifetime must be 86400s');
+        assert.strictEqual(defTok.tv, 0, 'JWT must embed tv claim');
+
+        let cookieMaxAge = null;
+        setCookie({ cookie: (n, v, o) => { cookieMaxAge = o.maxAge; } }, 'x');
+        assert.strictEqual(cookieMaxAge, 86400 * 1000, 'Cookie maxAge must match JWT TTL');
+
+        process.env.JWT_TTL_SECONDS = '3600';
+        const shortTok = jwtLib.decode(genToken(ttlUser));
+        assert.strictEqual(shortTok.exp - shortTok.iat, 3600, 'JWT_TTL_SECONDS override must apply');
+
+        process.env.JWT_TTL_SECONDS = 'not-a-number';
+        assert.strictEqual(getJwtTtlSeconds(), DEFAULT_JWT_TTL_SECONDS, 'Invalid TTL must fall back to default');
+        process.env.JWT_TTL_SECONDS = '-5';
+        assert.strictEqual(getJwtTtlSeconds(), DEFAULT_JWT_TTL_SECONDS, 'Negative TTL must fall back to default');
+        ttlOk = true;
+      } finally {
+        if (prevTtl !== undefined) {
+          process.env.JWT_TTL_SECONDS = prevTtl;
+        } else {
+          delete process.env.JWT_TTL_SECONDS;
+        }
+      }
+
+      // B. Wire revocation flow
+      const http = await import('node:http');
+      const { default: app } = await import('../src/server.js');
+      const server = http.createServer(app);
+      await new Promise((resolve) => server.listen(0, resolve));
+      const port = server.address().port;
+      const base = `http://localhost:${port}/api/auth`;
+      const revokeEmail = `revoke_${Date.now()}@test.io`;
+      const revokePass = 'RevokePassword123!';
+
+      try {
+        const regRes = await fetch(`${base}/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: revokeEmail, password: revokePass })
+        });
+        assert.strictEqual(regRes.status, 201);
+        const regData = await regRes.json();
+        const oldToken = regData.token;
+        assert.strictEqual(regData.user.tokenVersion, undefined, 'tokenVersion must not leak in user JSON');
+
+        // Legacy token without tv claim is accepted while tokenVersion is 0 (backward compatibility)
+        const legacyToken = jwtLib.sign(
+          { id: regData.user._id, email: revokeEmail },
+          (await import('../src/utils/token.js')).getJwtSecret(),
+          { expiresIn: 600 }
+        );
+        const legacyMe = await fetch(`${base}/me`, { headers: { Authorization: `Bearer ${legacyToken}` } });
+        assert.strictEqual(legacyMe.status, 200, 'Legacy token without tv must work while tokenVersion is 0');
+
+        const meBefore = await fetch(`${base}/me`, { headers: { Cookie: `token=${oldToken}` } });
+        assert.strictEqual(meBefore.status, 200, 'Token must be valid before logout');
+
+        // Logout with cookie -> revokes
+        const logoutRes = await fetch(`${base}/logout`, {
+          method: 'POST',
+          headers: { Cookie: `token=${oldToken}`, Origin: 'http://localhost:5173' }
+        });
+        assert.strictEqual(logoutRes.status, 200);
+        const clearCookie = logoutRes.headers.get('set-cookie') || '';
+        assert.ok(clearCookie.includes('token=;') || clearCookie.includes('Expires=Thu, 01 Jan 1970'), 'Logout must clear cookie');
+
+        const dbUser = await User.findOne({ email: revokeEmail });
+        assert.strictEqual(dbUser.tokenVersion, 1, 'Logout must increment tokenVersion');
+
+        // Old token rejected via cookie and bearer
+        const meCookieAfter = await fetch(`${base}/me`, { headers: { Cookie: `token=${oldToken}` } });
+        assert.strictEqual(meCookieAfter.status, 401, 'Revoked token via cookie must be rejected');
+        assert.strictEqual((await meCookieAfter.json()).error?.code, 'TOKEN_REVOKED');
+
+        const meBearerAfter = await fetch(`${base}/me`, { headers: { Authorization: `Bearer ${oldToken}` } });
+        assert.strictEqual(meBearerAfter.status, 401, 'Revoked token via bearer must be rejected');
+        assert.strictEqual((await meBearerAfter.json()).error?.code, 'TOKEN_REVOKED');
+
+        const legacyAfter = await fetch(`${base}/me`, { headers: { Authorization: `Bearer ${legacyToken}` } });
+        assert.strictEqual(legacyAfter.status, 401, 'Legacy token must be revoked after tokenVersion bump');
+
+        // Logging out again with a revoked token must not bump the version further
+        const logoutRevoked = await fetch(`${base}/logout`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${oldToken}` }
+        });
+        assert.strictEqual(logoutRevoked.status, 200);
+        assert.strictEqual((await User.findOne({ email: revokeEmail })).tokenVersion, 1, 'Revoked token cannot bump version');
+
+        // Fresh login issues a working token at the new version
+        const loginRes = await fetch(`${base}/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: revokeEmail, password: revokePass })
+        });
+        assert.strictEqual(loginRes.status, 200);
+        const newToken = (await loginRes.json()).token;
+        assert.strictEqual(jwtLib.decode(newToken).tv, 1, 'New token must carry the current tokenVersion');
+        const meNew = await fetch(`${base}/me`, { headers: { Authorization: `Bearer ${newToken}` } });
+        assert.strictEqual(meNew.status, 200, 'Newly issued token must be accepted');
+
+        // Anonymous logout (no token) still succeeds
+        const anonLogout = await fetch(`${base}/logout`, { method: 'POST' });
+        assert.strictEqual(anonLogout.status, 200);
+      } finally {
+        await User.deleteOne({ email: revokeEmail });
+        authIpRateLimiter.reset();
+        authEmailRateLimiter.reset();
+        await new Promise((resolve) => server.close(resolve));
+      }
+
+      recordTest('13. JWT Revocation via tokenVersion on Logout & 1-Day Configurable TTL (S5)', ttlOk);
+    } catch (err) {
+      recordTest('13. JWT Revocation via tokenVersion on Logout & Configurable TTL (S5)', false, err.message);
     }
   } finally {
     if (createdUserId) {

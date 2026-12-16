@@ -1,4 +1,4 @@
-import { verifyToken } from '../utils/token.js';
+import { verifyToken, getTokenVersionClaim } from '../utils/token.js';
 import User from '../models/User.js';
 
 /**
@@ -44,6 +44,16 @@ export async function requireAuth(req, res, next) {
       });
     }
 
+    const currentVersion = Number.isInteger(user.tokenVersion) ? user.tokenVersion : 0;
+    if (getTokenVersionClaim(decoded) !== currentVersion) {
+      return res.status(401).json({
+        error: {
+          code: 'TOKEN_REVOKED',
+          message: 'Session has been signed out. Please log in again.'
+        }
+      });
+    }
+
     req.user = user;
     next();
   } catch (error) {
@@ -65,7 +75,8 @@ export async function optionalAuth(req, res, next) {
       try {
         const decoded = verifyToken(token);
         const user = await User.findById(decoded.id);
-        if (user) {
+        const currentVersion = Number.isInteger(user?.tokenVersion) ? user.tokenVersion : 0;
+        if (user && getTokenVersionClaim(decoded) === currentVersion) {
           req.user = user;
         }
       } catch {

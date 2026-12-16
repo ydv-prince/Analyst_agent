@@ -146,7 +146,6 @@ async function runSessionsTestSuite() {
         },
         body: JSON.stringify({
           agentName: 'TestTenant_P3 User A Session 1',
-          model: 'mistral-large-latest',
           userId: userB._id.toString() // Forged tenant ID
         })
       });
@@ -157,6 +156,8 @@ async function runSessionsTestSuite() {
       const forgedIgnored =
         resForged.status === 201 &&
         sessionA !== null &&
+        sessionA.provider === null &&
+        sessionA.model === null &&
         sessionA.userId.toString() === userA._id.toString() &&
         sessionA.userId.toString() !== userB._id.toString();
 
@@ -845,6 +846,242 @@ async function runSessionsTestSuite() {
       );
     } catch (err) {
       recordTest('14. PATCH /api/sessions/:id Configuration & Credential Readiness', false, err.message);
+    }
+
+    // -------------------------------------------------------------
+    // Test 14b: Deterministic Message Ordering on Equal Timestamps (B5)
+    // -------------------------------------------------------------
+    try {
+      await Message.deleteMany({ sessionId: sessionA._id });
+      const equalTimestamp = new Date('2026-01-01T00:00:00.000Z');
+      const m1 = await Message.create({
+        sessionId: sessionA._id,
+        content: 'Equal-ts message 1',
+        role: 'user',
+        timestamp: equalTimestamp
+      });
+      const m2 = await Message.create({
+        sessionId: sessionA._id,
+        content: 'Equal-ts message 2',
+        role: 'assistant',
+        timestamp: equalTimestamp
+      });
+      const m3 = await Message.create({
+        sessionId: sessionA._id,
+        content: 'Equal-ts message 3',
+        role: 'user',
+        timestamp: equalTimestamp
+      });
+
+      const orderRes = await fetch(`${baseUrl}/api/sessions/${sessionA._id}`, {
+        headers: { Authorization: `Bearer ${tokenA}` }
+      });
+      const orderData = await orderRes.json();
+      await Message.deleteMany({ _id: { $in: [m1._id, m2._id, m3._id] } });
+
+      const returnedIds = (orderData.messages || []).map((m) => m.id || m._id);
+      const expectedIds = [m1._id.toString(), m2._id.toString(), m3._id.toString()];
+      const orderOk =
+        orderRes.status === 200 &&
+        returnedIds.length === 3 &&
+        returnedIds[0] === expectedIds[0] &&
+        returnedIds[1] === expectedIds[1] &&
+        returnedIds[2] === expectedIds[2];
+
+      recordTest(
+        '14b. Deterministic Message Ordering on Equal Timestamps (B5)',
+        orderOk,
+        `Returned order=${returnedIds.join(', ')}`
+      );
+    } catch (err) {
+      recordTest('14b. Deterministic Message Ordering on Equal Timestamps (B5)', false, err.message);
+    }
+
+    // -------------------------------------------------------------
+    // Test 14c: POST /api/sessions Shared Validation & Unconfigured Defaults (B6, B7)
+    // -------------------------------------------------------------
+    try {
+      // 1. Default unconfigured creation yields provider: null, model: null
+      const defaultCreateRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({ agentName: 'TestTenant_P3 Default Unconfigured' })
+      });
+      assert.strictEqual(defaultCreateRes.status, 201);
+      const defaultCreateJson = await defaultCreateRes.json();
+      assert.strictEqual(defaultCreateJson.provider, null, 'Default session provider must be null');
+      assert.strictEqual(defaultCreateJson.model, null, 'Default session model must be null');
+
+      // 2. Unpaired provider or model rejected with 400 INVALID_SESSION_CONFIG
+      const onlyProviderRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({ agentName: 'TestTenant_P3 OnlyProvider', provider: 'mistral' })
+      });
+      assert.strictEqual(onlyProviderRes.status, 400);
+      assert.strictEqual((await onlyProviderRes.json())?.error?.code, 'INVALID_SESSION_CONFIG');
+
+      const onlyModelRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({ agentName: 'TestTenant_P3 OnlyModel', model: 'mistral-large-latest' })
+      });
+      assert.strictEqual(onlyModelRes.status, 400);
+      assert.strictEqual((await onlyModelRes.json())?.error?.code, 'INVALID_SESSION_CONFIG');
+
+      // 3. Incompatible provider/model rejected with 400 INCOMPATIBLE_PROVIDER_MODEL
+      const incompCreateRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({ agentName: 'TestTenant_P3 Incomp', provider: 'mistral', model: 'gpt-4o' })
+      });
+      assert.strictEqual(incompCreateRes.status, 400);
+      assert.strictEqual((await incompCreateRes.json())?.error?.code, 'INCOMPATIBLE_PROVIDER_MODEL');
+
+      // 4. Retired model rejected with 400 UNSUPPORTED_MODEL
+      const retiredCreateRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({ agentName: 'TestTenant_P3 Retired', provider: 'gemini', model: 'gemini-1.5-pro' })
+      });
+      assert.strictEqual(retiredCreateRes.status, 400);
+      assert.strictEqual((await retiredCreateRes.json())?.error?.code, 'UNSUPPORTED_MODEL');
+
+      // 5. Missing verified credential for openai rejected with 400 CREDENTIAL_NOT_READY
+      const noCredCreateRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({ agentName: 'TestTenant_P3 NoCred', provider: 'openai', model: 'gpt-4o' })
+      });
+      assert.strictEqual(noCredCreateRes.status, 400);
+      assert.strictEqual((await noCredCreateRes.json())?.error?.code, 'CREDENTIAL_NOT_READY');
+
+      // 6. Valid paired provider/model with verified Mistral key succeeds (201)
+      const validCreateRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`
+        },
+        body: JSON.stringify({
+          agentName: 'TestTenant_P3 Valid Configured',
+          provider: 'mistral',
+          model: 'mistral-large-latest'
+        })
+      });
+      assert.strictEqual(validCreateRes.status, 201);
+      const validCreateJson = await validCreateRes.json();
+      assert.strictEqual(validCreateJson.provider, 'mistral');
+      assert.strictEqual(validCreateJson.model, 'mistral-large-latest');
+
+      recordTest(
+        '14c. POST /api/sessions Shared Validation & Unconfigured Defaults (B6, B7)',
+        true,
+        'Unconfigured defaults are null/null; unpaired, incompatible, retired, and unverified configs rejected'
+      );
+    } catch (err) {
+      recordTest('14c. POST /api/sessions Shared Validation & Unconfigured Defaults (B6, B7)', false, err.message);
+    }
+
+    // -------------------------------------------------------------
+    // Test 14d: DELETE /api/sessions/:id Cascade & Ownership + GET /api/sessions Pagination (A7)
+    // -------------------------------------------------------------
+    try {
+      const createdIds = [];
+      for (let i = 1; i <= 3; i++) {
+        const sRes = await fetch(`${baseUrl}/api/sessions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${tokenA}`
+          },
+          body: JSON.stringify({ agentName: `TestTenant_P3 Paginate_${i}` })
+        });
+        assert.strictEqual(sRes.status, 201);
+        const sJson = await sRes.json();
+        createdIds.push(sJson.id || sJson._id);
+      }
+
+      // Paginated listing page=1, limit=2
+      const page1Res = await fetch(`${baseUrl}/api/sessions?page=1&limit=2`, {
+        headers: { Authorization: `Bearer ${tokenA}` }
+      });
+      assert.strictEqual(page1Res.status, 200);
+      const page1Json = await page1Res.json();
+      assert.strictEqual(page1Json.sessions?.length, 2, 'limit=2 must return 2 sessions');
+      assert.ok(page1Json.pagination?.total >= 3, 'pagination.total must reflect all user sessions');
+      assert.strictEqual(page1Json.pagination?.page, 1);
+      assert.strictEqual(page1Json.pagination?.limit, 2);
+      assert.strictEqual(page1Json.pagination?.hasMore, true);
+
+      // Invalid pagination params rejected
+      const badPageRes = await fetch(`${baseUrl}/api/sessions?page=0`, {
+        headers: { Authorization: `Bearer ${tokenA}` }
+      });
+      assert.strictEqual(badPageRes.status, 400);
+      assert.strictEqual((await badPageRes.json())?.error?.code, 'INVALID_PAGINATION');
+
+      const badLimitRes = await fetch(`${baseUrl}/api/sessions?limit=999`, {
+        headers: { Authorization: `Bearer ${tokenA}` }
+      });
+      assert.strictEqual(badLimitRes.status, 400);
+      assert.strictEqual((await badLimitRes.json())?.error?.code, 'INVALID_PAGINATION');
+
+      // Seed 2 messages in the first created session
+      const targetId = createdIds[0];
+      await Message.create([
+        { sessionId: targetId, role: 'user', content: 'Delete test msg 1', timestamp: new Date() },
+        { sessionId: targetId, role: 'assistant', content: 'Delete test msg 2', timestamp: new Date() }
+      ]);
+
+      // Cross-tenant DELETE rejected with 404 and leaves session + messages untouched
+      const crossDeleteRes = await fetch(`${baseUrl}/api/sessions/${targetId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${tokenB}` }
+      });
+      assert.strictEqual(crossDeleteRes.status, 404);
+      assert.strictEqual((await crossDeleteRes.json())?.error?.code, 'SESSION_NOT_FOUND');
+      assert.ok(await Session.findById(targetId), 'Cross-tenant delete must not remove session');
+      assert.strictEqual(await Message.countDocuments({ sessionId: targetId }), 2, 'Cross-tenant delete must not remove messages');
+
+      // Owner DELETE removes session and cascades message deletion
+      const ownerDeleteRes = await fetch(`${baseUrl}/api/sessions/${targetId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${tokenA}` }
+      });
+      assert.strictEqual(ownerDeleteRes.status, 200);
+      const ownerDeleteJson = await ownerDeleteRes.json();
+      assert.strictEqual(ownerDeleteJson.success, true);
+      assert.strictEqual(ownerDeleteJson.deletedSessionId, targetId);
+      assert.strictEqual(ownerDeleteJson.deletedMessagesCount, 2);
+      assert.strictEqual(await Session.findById(targetId), null, 'Owner delete must remove session');
+      assert.strictEqual(await Message.countDocuments({ sessionId: targetId }), 0, 'Owner delete must cascade delete messages');
+
+      recordTest(
+        '14d. DELETE /api/sessions/:id Cascade & Ownership + GET /api/sessions Pagination (A7)',
+        true,
+        `Pagination verified (total=${page1Json.pagination.total}); cascade deleted 2 messages`
+      );
+    } catch (err) {
+      recordTest('14d. DELETE /api/sessions/:id Cascade & Ownership + GET /api/sessions Pagination (A7)', false, err.message);
     }
 
     // -------------------------------------------------------------
