@@ -3,7 +3,7 @@ const API_BASE = '/api';
 /**
  * HTTP API client for communicating with the Node.js/Express backend.
  * Uses native fetch and handles structured error envelopes.
- * Transmits authentication credentials (cookies) with same-origin requests.
+ * Transmits authentication credentials (HttpOnly cookies) with same-origin requests.
  */
 async function request(endpoint, options = {}) {
   const url = `${API_BASE}${endpoint}`;
@@ -20,6 +20,9 @@ async function request(endpoint, options = {}) {
       headers
     });
   } catch (networkError) {
+    if (networkError && (networkError.name === 'AbortError' || networkError.code === 'ABORT_ERR')) {
+      throw networkError;
+    }
     const error = new Error(`Network failure connecting to backend: ${networkError.message}`);
     error.code = 'NETWORK_ERROR';
     error.status = 0;
@@ -62,6 +65,64 @@ export const api = {
    * Health status check
    */
   getHealth: () => request('/health'),
+
+  /**
+   * Retrieve currently authenticated user session via HttpOnly cookie.
+   */
+  getCurrentUser: () => request('/auth/me'),
+
+  /**
+   * Authenticate with email and password; establishes HttpOnly session cookie.
+   */
+  login: ({ email, password } = {}) => {
+    if (typeof email !== 'string' || !email.trim() || typeof password !== 'string' || !password) {
+      const err = new Error('Email and password are required.');
+      err.code = 'MISSING_CREDENTIALS';
+      err.status = 400;
+      return Promise.reject(err);
+    }
+    return request('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        email: email.trim(),
+        password
+      })
+    });
+  },
+
+  /**
+   * Register a new analyst account; establishes HttpOnly session cookie.
+   */
+  register: ({ email, password, displayName } = {}) => {
+    if (typeof email !== 'string' || !email.trim()) {
+      const err = new Error('A valid email address is required.');
+      err.code = 'INVALID_EMAIL';
+      err.status = 400;
+      return Promise.reject(err);
+    }
+    if (typeof password !== 'string' || password.length < 8) {
+      const err = new Error('Password must be at least 8 characters long.');
+      err.code = 'WEAK_PASSWORD';
+      err.status = 400;
+      return Promise.reject(err);
+    }
+    const payload = {
+      email: email.trim(),
+      password
+    };
+    if (typeof displayName === 'string' && displayName.trim()) {
+      payload.displayName = displayName.trim();
+    }
+    return request('/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  },
+
+  /**
+   * Sign out and revoke active JWT cookie session.
+   */
+  logout: () => request('/auth/logout', { method: 'POST' }),
 
   /**
    * List sessions belonging to the authenticated user (supports optional { page, limit } pagination).

@@ -1,30 +1,57 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import { useAgent } from '../context/AgentContext.jsx';
 import api from '../services/api.js';
 import { ApiKeyModal } from '../components/ApiKeyModal.jsx';
+import { ConfirmDialog } from '../components/ConfirmDialog.jsx';
 import {
   ArrowBackIcon,
   KeyIcon,
-  ChevronRightIcon,
   CheckIcon,
   ExclamationIcon,
   RefreshIcon,
-  TrashIcon
+  TrashIcon,
+  ShieldIcon,
+  ProviderMark,
+  LogoutIcon,
+  PersonIcon
 } from '../components/Icons.jsx';
 
 const PROVIDERS = [
-  { id: 'mistral', name: 'Mistral AI', note: 'Certified model: mistral-large-latest' },
-  { id: 'openai', name: 'OpenAI', note: 'Certified model: gpt-4o' },
-  { id: 'gemini', name: 'Google Gemini', note: 'Adapter certification in progress' },
-  { id: 'anthropic', name: 'Anthropic', note: 'Adapter certification in progress' }
+  {
+    id: 'mistral',
+    name: 'Mistral AI',
+    titleLabel: 'Mistral API Key',
+    certifiedModel: 'mistral-large-latest',
+    description: 'High-reasoning analytical synthesis and structured Python tool generation.'
+  },
+  {
+    id: 'openai',
+    name: 'OpenAI',
+    titleLabel: 'OpenAI API Key',
+    certifiedModel: 'gpt-4o',
+    description: 'Flagship multimodal reasoning and statistical code generation.'
+  },
+  {
+    id: 'gemini',
+    name: 'Google Gemini',
+    titleLabel: 'Google Gemini API Key',
+    certifiedModel: 'gemini-4-carbon',
+    description: 'Header-authenticated x-goog-api-key inference over large tabular contexts.'
+  },
+  {
+    id: 'anthropic',
+    name: 'Anthropic',
+    titleLabel: 'Anthropic API Key',
+    certifiedModel: 'claude-sonnet-5-5',
+    description: 'Nuanced data storytelling, edge-case auditing, and clean Python scripts.'
+  }
 ];
 
 /**
- * SettingsPage component managing application preferences and full BYOK configuration.
- * Provides controls for listing, adding, replacing, validating, and deleting API keys.
+ * SettingsPage component managing BYOK Vault credentials, account security, and runtime preferences.
  */
 export function SettingsPage() {
-  const { goBack, keys, refreshKeys } = useAgent();
+  const { goBack, keys, refreshKeys, user, logout } = useAgent();
 
   const [modalState, setModalState] = useState({
     isOpen: false,
@@ -32,11 +59,16 @@ export function SettingsPage() {
     existingMask: null
   });
 
+  const [deleteTargetProvider, setDeleteTargetProvider] = useState(null);
   const [loadingProvider, setLoadingProvider] = useState({});
   const [providerError, setProviderError] = useState({});
   const [providerSuccess, setProviderSuccess] = useState({});
   const [showToast, setShowToast] = useState(false);
-  const [showPlaceholderNotice, setShowPlaceholderNotice] = useState(false);
+
+  const verifiedCount = useMemo(() => {
+    if (!Array.isArray(keys)) return 0;
+    return keys.filter((k) => k.validationStatus === 'verified').length;
+  }, [keys]);
 
   const handleSave = () => {
     setShowToast(true);
@@ -82,7 +114,7 @@ export function SettingsPage() {
     try {
       const res = await api.validateKey(provider);
       if (res?.key?.validationStatus === 'verified') {
-        setProviderSuccess((prev) => ({ ...prev, [provider]: 'Key verified successfully.' }));
+        setProviderSuccess((prev) => ({ ...prev, [provider]: 'Credential verified with upstream provider.' }));
       } else {
         setProviderError((prev) => ({
           ...prev,
@@ -101,10 +133,9 @@ export function SettingsPage() {
     }
   };
 
-  const handleDelete = async (provider) => {
-    if (!window.confirm(`Are you sure you want to delete the ${provider} API key?`)) {
-      return;
-    }
+  const handleConfirmDelete = async () => {
+    const provider = deleteTargetProvider;
+    if (!provider) return;
 
     setLoadingProvider((prev) => ({ ...prev, [provider]: 'deleting' }));
     setProviderError((prev) => ({ ...prev, [provider]: null }));
@@ -112,13 +143,15 @@ export function SettingsPage() {
 
     try {
       await api.deleteKey(provider);
-      setProviderSuccess((prev) => ({ ...prev, [provider]: 'Key removed successfully.' }));
+      setProviderSuccess((prev) => ({ ...prev, [provider]: 'Key removed from vault.' }));
+      setDeleteTargetProvider(null);
       await refreshKeys();
     } catch (err) {
       setProviderError((prev) => ({
         ...prev,
         [provider]: err.message || 'Failed to delete key.'
       }));
+      setDeleteTargetProvider(null);
     } finally {
       setLoadingProvider((prev) => ({ ...prev, [provider]: null }));
     }
@@ -132,41 +165,41 @@ export function SettingsPage() {
     switch (status) {
       case 'verified':
         return (
-          <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-green-500/10 text-green-400 border border-green-500/20">
-            <CheckIcon className="w-3 h-3 mr-1" />
-            Verified
+          <span className="inline-flex items-center gap-1 rounded border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-400">
+            <CheckIcon className="h-3 w-3" />
+            <span>Verified</span>
           </span>
         );
       case 'rate_limited':
         return (
-          <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-amber-500/10 text-amber-400 border border-amber-500/20">
-            <ExclamationIcon className="w-3 h-3 mr-1" />
-            Rate Limited
+          <span className="inline-flex items-center gap-1 rounded border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-300">
+            <ExclamationIcon className="h-3 w-3" />
+            <span>Rate Limited</span>
           </span>
         );
       case 'invalid':
         return (
-          <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-red-500/10 text-red-400 border border-red-500/20">
-            <ExclamationIcon className="w-3 h-3 mr-1" />
-            Invalid
+          <span className="inline-flex items-center gap-1 rounded border border-red-500/25 bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-400">
+            <ExclamationIcon className="h-3 w-3" />
+            <span>Invalid</span>
           </span>
         );
       case 'expired':
         return (
-          <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-red-500/10 text-red-400 border border-red-500/20">
-            <ExclamationIcon className="w-3 h-3 mr-1" />
-            Expired
+          <span className="inline-flex items-center gap-1 rounded border border-red-500/25 bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-400">
+            <ExclamationIcon className="h-3 w-3" />
+            <span>Expired</span>
           </span>
         );
       case 'unverified':
         return (
-          <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-yellow-500/10 text-yellow-400 border border-yellow-500/20">
+          <span className="inline-flex items-center rounded border border-amber-500/20 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-300">
             Unverified
           </span>
         );
       default:
         return (
-          <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-white/5 text-white/50 border border-white/10">
+          <span className="inline-flex items-center rounded border border-white/[0.08] bg-canvas px-2 py-0.5 text-[11px] font-medium text-ink-muted">
             Not Configured
           </span>
         );
@@ -174,95 +207,131 @@ export function SettingsPage() {
   };
 
   return (
-    <div className="min-h-screen bg-scaffold text-white flex flex-col font-sans selection:bg-brand-primary/30">
-      {/* Top App Bar */}
-      <header className="sticky top-0 z-20 bg-scaffold/90 backdrop-blur-md border-b border-white/5 px-4 sm:px-6 py-4 flex items-center space-x-3">
-        <button
-          onClick={goBack}
-          className="p-2 rounded-xl text-white/70 hover:text-white hover:bg-white/5 transition-colors"
-          title="Back"
-          aria-label="Back"
-        >
-          <ArrowBackIcon className="w-5 h-5" />
-        </button>
-        <h1 className="text-xl font-display font-bold text-white">Settings</h1>
+    <div className="flex-1 overflow-y-auto bg-canvas text-ink-primary">
+      {/* Top Page Header */}
+      <header className="sticky top-0 z-10 border-b border-white/[0.07] bg-canvas/90 backdrop-blur-md px-5 py-3.5 sm:px-8">
+        <div className="mx-auto flex max-w-4xl items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={goBack}
+              className="rounded-md p-1.5 text-ink-secondary hover:bg-white/5 hover:text-ink-primary"
+              title="Back"
+              aria-label="Back"
+            >
+              <ArrowBackIcon className="h-4 w-4" />
+            </button>
+            <div>
+              <h1 className="text-base font-semibold tracking-tight text-ink-primary sm:text-lg">
+                Vault & Workspace Settings
+              </h1>
+              <p className="text-xs text-ink-secondary">
+                Envelope-encrypted BYOK credentials, runtime policies, and session security.
+              </p>
+            </div>
+          </div>
+
+          <div className="hidden sm:inline-flex items-center gap-1.5 rounded-md border border-white/[0.08] bg-panel px-2.5 py-1 text-xs text-ink-secondary tabular-nums">
+            <ShieldIcon className="h-3.5 w-3.5 text-emerald-400" />
+            <span>{verifiedCount} / 4 Verified</span>
+          </div>
+        </div>
       </header>
 
-      {/* Settings Form Container */}
-      <main className="flex-1 max-w-2xl w-full mx-auto p-6 sm:p-8 space-y-8">
+      <main className="mx-auto max-w-4xl space-y-8 px-5 py-6 sm:px-8 pb-14">
         {/* Section 1: API Configuration (BYOK Vault) */}
-        <section className="space-y-4">
-          <div className="flex items-center space-x-3 text-brand-primary">
-            <KeyIcon className="w-5 h-5" />
-            <h2 className="text-sm font-bold tracking-wider text-white/90 uppercase">
-              API Configuration
-            </h2>
+        <section aria-labelledby="vault-heading" className="space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-2">
+                <KeyIcon className="h-4 w-4 text-accent" />
+                <h2 id="vault-heading" className="text-sm font-semibold text-ink-primary">
+                  API Configuration
+                </h2>
+              </div>
+              <p className="mt-1 text-xs leading-relaxed text-ink-secondary">
+                Provider API credentials are verified upstream prior to storage and encrypted on the backend with per-record AES-256-GCM DEKs and tenant AAD binding.
+              </p>
+            </div>
           </div>
-          <p className="text-xs text-white/50 leading-relaxed">
-            Mistral API credentials are managed securely on the backend. Configuration status has not yet been verified.
-            Configure your individual provider API keys below with envelope encryption (AES-256-GCM).
-          </p>
 
-          <div className="space-y-3">
+          <div className="grid grid-cols-1 gap-3">
             {PROVIDERS.map((p) => {
               const keyRecord = getKeyForProvider(p.id);
-              const isConfigured = !!keyRecord;
+              const isConfigured = Boolean(keyRecord);
               const status = keyRecord ? keyRecord.validationStatus : 'not_configured';
-              const isLoadingThis = !!loadingProvider[p.id];
+              const isLoadingThis = Boolean(loadingProvider[p.id]);
               const err = providerError[p.id];
               const succ = providerSuccess[p.id];
 
               return (
                 <div
                   key={p.id}
-                  className="bg-card rounded-[20px] p-5 border border-white/5 space-y-3 hover:border-white/10 transition-colors"
+                  className="rounded-lg border border-white/[0.08] bg-panel p-4 transition-colors hover:border-white/15"
                 >
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <div className="text-white text-sm font-bold flex items-center space-x-2">
-                        <span>{p.id === 'mistral' ? 'Mistral API Key' : p.name}</span>
-                        {renderStatusBadge(status)}
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                    <div className="flex items-start gap-3">
+                      <div className="mt-0.5 flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-md border border-white/[0.08] bg-surface">
+                        <ProviderMark provider={p.id} className="h-4 w-4" />
                       </div>
-                      <div className="text-white/40 text-xs mt-0.5 font-mono">
-                        {p.note}
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs sm:text-sm font-semibold text-ink-primary">
+                            {p.titleLabel}
+                          </span>
+                          {renderStatusBadge(status)}
+                        </div>
+                        <p className="mt-1 text-xs text-ink-secondary">{p.description}</p>
+                        <div className="mt-1.5 inline-flex items-center gap-1.5 font-mono text-[11px] text-ink-muted">
+                          <span>Certified model:</span>
+                          <span className="rounded border border-white/[0.07] bg-surface px-1.5 py-0.5 text-ink-secondary">
+                            {p.certifiedModel}
+                          </span>
+                        </div>
                       </div>
                     </div>
 
-                    <div className="flex items-center space-x-2">
+                    <div className="flex flex-shrink-0 items-center gap-1.5 self-end sm:self-start">
                       {isConfigured ? (
                         <>
                           <button
                             type="button"
                             onClick={() => handleRevalidate(p.id)}
                             disabled={isLoadingThis}
-                            className="p-2 rounded-xl bg-white/5 hover:bg-white/10 text-white/70 hover:text-white text-xs flex items-center transition-colors disabled:opacity-40"
+                            className="btn-secondary py-1.5 px-2.5"
                             title="Re-verify Key"
                           >
-                            <RefreshIcon className={`w-4 h-4 ${isLoadingThis === 'validating' ? 'animate-spin' : ''}`} />
+                            <RefreshIcon
+                              className={`h-3.5 w-3.5 ${
+                                loadingProvider[p.id] === 'validating' ? 'animate-spin' : ''
+                              }`}
+                            />
+                            <span>Verify</span>
                           </button>
                           <button
                             type="button"
                             onClick={() => handleOpenReplace(p.id, keyRecord.keyMask)}
                             disabled={isLoadingThis}
-                            className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-white text-xs font-medium transition-colors disabled:opacity-40"
+                            className="btn-secondary py-1.5 px-2.5"
                           >
                             Replace
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleDelete(p.id)}
+                            onClick={() => setDeleteTargetProvider(p.id)}
                             disabled={isLoadingThis}
-                            className="p-2 rounded-xl bg-red-500/10 hover:bg-red-500/20 text-red-400 text-xs transition-colors disabled:opacity-40"
+                            className="rounded-md border border-red-500/20 bg-red-500/10 p-1.5 text-red-400 transition-colors hover:bg-red-500/20 disabled:opacity-40"
                             title="Delete Key"
+                            aria-label={`Delete ${p.name} key`}
                           >
-                            <TrashIcon className="w-4 h-4" />
+                            <TrashIcon className="h-3.5 w-3.5" />
                           </button>
                         </>
                       ) : (
                         <button
                           type="button"
                           onClick={() => handleOpenAdd(p.id)}
-                          className="px-3 py-1.5 rounded-xl bg-brand-primary hover:bg-brand-primary/90 text-white text-xs font-bold transition-all shadow-md shadow-brand-primary/20"
+                          className="btn-primary py-1.5"
                         >
                           + Add Key
                         </button>
@@ -271,24 +340,25 @@ export function SettingsPage() {
                   </div>
 
                   {keyRecord && (
-                    <div className="text-xs text-white/50 font-mono bg-black/20 rounded-xl px-3 py-2 flex items-center justify-between">
-                      <span>Active: {keyRecord.keyMask}</span>
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/[0.06] bg-canvas px-3 py-2 font-mono text-xs text-ink-secondary">
+                      <span>Active key: {keyRecord.keyMask}</span>
                       {keyRecord.lastValidatedAt && (
-                        <span className="text-[11px] text-white/30">
-                          Tested: {new Date(keyRecord.lastValidatedAt).toLocaleTimeString()}
+                        <span className="tabular-nums text-[11px] text-ink-muted">
+                          Verified {new Date(keyRecord.lastValidatedAt).toLocaleString()}
                         </span>
                       )}
                     </div>
                   )}
 
-                  {/* Status Recovery Notices */}
+                  {/* Status Recovery Callouts */}
                   {status === 'rate_limited' && (
-                    <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-400 text-xs flex items-center justify-between">
-                      <span>Rate limit reached upstream. Please wait or replace key.</span>
+                    <div className="mt-3 flex items-center justify-between rounded-md border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+                      <span>Upstream rate limit reached during check. Wait briefly or replace key.</span>
                       <button
+                        type="button"
                         onClick={() => handleRevalidate(p.id)}
                         disabled={isLoadingThis}
-                        className="underline ml-2 text-xs hover:text-amber-300"
+                        className="ml-2 font-medium underline hover:text-amber-200"
                       >
                         Retry Validation
                       </button>
@@ -296,11 +366,12 @@ export function SettingsPage() {
                   )}
 
                   {(status === 'invalid' || status === 'expired') && (
-                    <div className="p-2.5 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 text-xs flex items-center justify-between">
-                      <span>Credential is {status}. Update key to restore access.</span>
+                    <div className="mt-3 flex items-center justify-between rounded-md border border-red-500/25 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+                      <span>Credential is {status}. Replace key to restore inference access.</span>
                       <button
+                        type="button"
                         onClick={() => handleOpenReplace(p.id, keyRecord.keyMask)}
-                        className="underline ml-2 text-xs hover:text-red-300"
+                        className="ml-2 font-medium underline hover:text-red-200"
                       >
                         Update Key
                       </button>
@@ -308,13 +379,13 @@ export function SettingsPage() {
                   )}
 
                   {err && (
-                    <div className="p-2.5 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 text-xs">
+                    <div className="mt-3 rounded-md border border-red-500/25 bg-red-500/10 px-3 py-2 text-xs text-red-300">
                       {err}
                     </div>
                   )}
 
                   {succ && (
-                    <div className="p-2.5 rounded-xl bg-green-500/10 border border-green-500/20 text-green-400 text-xs">
+                    <div className="mt-3 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
                       {succ}
                     </div>
                   )}
@@ -324,124 +395,165 @@ export function SettingsPage() {
           </div>
         </section>
 
-        {/* Section 2: Agent Preferences */}
-        <section className="space-y-4">
-          <div className="flex items-center space-x-3 text-brand-primary">
-            <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.75} d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4" />
-            </svg>
-            <h2 className="text-sm font-bold tracking-wider text-white/90 uppercase">
-              Agent Preferences
-            </h2>
-          </div>
+        {/* Section 2: Agent Preferences & Runtime Execution */}
+        <section aria-labelledby="preferences-heading" className="space-y-3">
+          <h2 id="preferences-heading" className="text-sm font-semibold text-ink-primary">
+            Agent Preferences
+          </h2>
 
-          <div className="space-y-3">
-            {/* Model Selector Tile */}
-            <div
-              onClick={() => setShowPlaceholderNotice(true)}
-              className="bg-card rounded-[20px] p-5 border border-white/5 flex items-center justify-between cursor-pointer hover:border-white/10 transition-colors"
-            >
+          <div className="divide-y divide-white/[0.06] rounded-lg border border-white/[0.08] bg-panel">
+            <div className="flex items-center justify-between gap-4 p-4">
               <div>
-                <div className="text-white text-sm font-bold">Mistral Model</div>
-                <div className="text-white/40 text-xs font-mono mt-0.5">
-                  mistral-large-latest
+                <div className="text-xs font-semibold text-ink-primary">
+                  Per-Session Authoritative Model Binding
                 </div>
+                <p className="mt-0.5 text-xs text-ink-secondary">
+                  Provider and model selection (such as <code className="font-mono text-ink-primary">mistral-large-latest</code> or <code className="font-mono text-ink-primary">gpt-4o</code>) is locked per session on the workbench toolbar.
+                </p>
               </div>
-              <div className="w-8 h-8 rounded-full bg-white/5 flex items-center justify-center text-white/60">
-                <ChevronRightIcon className="w-4 h-4" />
-              </div>
+              <span className="rounded border border-emerald-500/20 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-400">
+                Enforced
+              </span>
             </div>
 
-            {showPlaceholderNotice && (
-              <div className="p-3 rounded-xl bg-white/[0.03] border border-white/10 text-xs text-white/60 flex items-center justify-between">
-                <span>Model selection is configured directly per session on the Chat page.</span>
-                <button
-                  onClick={() => setShowPlaceholderNotice(false)}
-                  className="text-white/40 hover:text-white ml-2 text-xs"
-                >
-                  ✕
-                </button>
+            <div className="flex items-center justify-between gap-4 p-4 select-none">
+              <div>
+                <div className="text-xs font-semibold text-ink-primary">Advanced Reasoning & Tool Loop</div>
+                <p className="mt-0.5 text-xs text-ink-secondary">
+                  Bounded multi-turn <code className="font-mono text-sky-300">python-exec</code> sandbox execution and automatic chart capture.
+                </p>
               </div>
-            )}
-
-            {/* Toggle 1: Advanced Reasoning */}
-            <div className="bg-card rounded-[20px] p-4 sm:p-5 border border-white/5 flex items-center justify-between select-none">
-              <span className="text-white text-sm font-medium">Advanced Reasoning</span>
               <div
-                className="relative inline-flex h-6 w-11 flex-shrink-0 cursor-default rounded-full border-2 border-transparent bg-brand-primary"
+                className="relative inline-flex h-5 w-9 flex-shrink-0 cursor-default rounded-full border-2 border-transparent bg-accent"
                 role="switch"
                 aria-checked={true}
                 aria-disabled={true}
               >
-                <span className="pointer-events-none inline-block h-5 w-5 transform translate-x-5 rounded-full bg-white shadow ring-0" />
+                <span className="pointer-events-none inline-block h-4 w-4 translate-x-4 transform rounded-full bg-white" />
               </div>
             </div>
 
-            {/* Toggle 2: Streaming Responses */}
-            <div className="bg-card rounded-[20px] p-4 sm:p-5 border border-white/5 flex items-center justify-between select-none">
-              <span className="text-white text-sm font-medium">Streaming Responses</span>
+            <div className="flex items-center justify-between gap-4 p-4 select-none">
+              <div>
+                <div className="text-xs font-semibold text-ink-primary">Streaming Responses</div>
+                <p className="mt-0.5 text-xs text-ink-secondary">
+                  Responses currently deliver deterministically after tool-loop verification completes.
+                </p>
+              </div>
               <div
-                className="relative inline-flex h-6 w-11 flex-shrink-0 cursor-default rounded-full border-2 border-transparent bg-white/10"
+                className="relative inline-flex h-5 w-9 flex-shrink-0 cursor-default rounded-full border-2 border-transparent bg-white/10"
                 role="switch"
                 aria-checked={false}
                 aria-disabled={true}
               >
-                <span className="pointer-events-none inline-block h-5 w-5 transform translate-x-0 rounded-full bg-white shadow ring-0" />
+                <span className="pointer-events-none inline-block h-4 w-4 translate-x-0 transform rounded-full bg-white/70" />
               </div>
             </div>
           </div>
         </section>
 
-        {/* Section 3: About */}
-        <section className="space-y-4">
-          <div className="flex items-center space-x-3 text-brand-primary">
-            <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.75} d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-            </svg>
-            <h2 className="text-sm font-bold tracking-wider text-white/90 uppercase">
-              About
-            </h2>
+        {/* Section 3: Account & System About */}
+        <section aria-labelledby="about-heading" className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          {/* Account Card */}
+          <div className="rounded-lg border border-white/[0.08] bg-panel p-4 flex flex-col justify-between">
+            <div>
+              <div className="flex items-center gap-2 text-xs font-semibold text-ink-primary">
+                <PersonIcon className="h-4 w-4 text-accent" />
+                <span>Authenticated Account</span>
+              </div>
+              <div className="mt-3 space-y-1.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-ink-secondary">Display Name</span>
+                  <span className="font-medium text-ink-primary">
+                    {user?.displayName || 'Data Analyst'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-ink-secondary">Email</span>
+                  <span className="font-mono text-ink-primary">{user?.email || '—'}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-ink-secondary">Session Transport</span>
+                  <span className="font-mono text-[11px] text-ink-secondary">HttpOnly Cookie</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-4 border-t border-white/[0.06] pt-3 flex justify-end">
+              <button
+                type="button"
+                onClick={logout}
+                className="inline-flex items-center gap-1.5 rounded-md border border-red-500/25 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-300 transition-colors hover:bg-red-500/20"
+              >
+                <LogoutIcon className="h-3.5 w-3.5" />
+                <span>Sign Out Everywhere</span>
+              </button>
+            </div>
           </div>
 
-          <div className="bg-card rounded-[20px] p-5 border border-white/5 space-y-3 text-sm">
-            <div className="flex items-center justify-between">
-              <span className="text-white/60">Version</span>
-              <span className="text-white font-bold font-mono">1.0.0</span>
+          {/* About Card */}
+          <div className="rounded-lg border border-white/[0.08] bg-panel p-4 flex flex-col justify-between">
+            <div>
+              <h2 id="about-heading" className="text-xs font-semibold text-ink-primary">
+                About
+              </h2>
+              <div className="mt-3 space-y-2 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-ink-secondary">Version</span>
+                  <span className="font-mono font-semibold text-ink-primary">1.0.0</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-ink-secondary">Architecture</span>
+                  <span className="font-medium text-ink-primary">Multi-Provider BYOK Vault</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-ink-secondary">Sandbox Runtime</span>
+                  <span className="font-mono text-[11px] text-ink-secondary">
+                    Docker Python 3.12 (pandas/matplotlib)
+                  </span>
+                </div>
+              </div>
             </div>
-            <div className="h-px bg-white/5" />
-            <div className="flex items-center justify-between">
-              <span className="text-white/60">Architecture</span>
-              <span className="text-white font-bold">Multi-Provider BYOK Vault</span>
+
+            <div className="mt-4 border-t border-white/[0.06] pt-3 flex justify-end">
+              <button type="button" onClick={handleSave} className="btn-primary">
+                Save Configuration
+              </button>
             </div>
           </div>
         </section>
 
-        {/* Save Configuration Button */}
-        <div className="pt-2">
-          <button
-            onClick={handleSave}
-            className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-brand-primary to-brand-secondary text-white font-bold text-sm shadow-lg shadow-brand-primary/20 hover:opacity-95 active:scale-[0.99] transition-all flex items-center justify-center space-x-2"
-          >
-            <span>Save Configuration</span>
-          </button>
-        </div>
-
         {/* Success Toast */}
         {showToast && (
-          <div className="fixed bottom-6 right-6 z-50 bg-green-500/90 backdrop-blur-md text-white px-5 py-3 rounded-2xl shadow-xl flex items-center space-x-2 border border-white/10 animate-fade-in">
-            <CheckIcon className="w-5 h-5 text-white" />
-            <span className="text-sm font-medium">Settings saved successfully</span>
+          <div
+            role="status"
+            className="fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-panel px-4 py-2.5 text-xs font-medium text-emerald-300 shadow-panel"
+          >
+            <CheckIcon className="h-4 w-4 text-emerald-400" />
+            <span>Settings saved successfully</span>
           </div>
         )}
       </main>
 
-      {/* BYOK Credential Modal */}
+      {/* BYOK Credential Add/Replace Modal */}
       <ApiKeyModal
         isOpen={modalState.isOpen}
         provider={modalState.provider}
         existingMask={modalState.existingMask}
         onClose={handleCloseModal}
         onRefreshKeys={refreshKeys}
+      />
+
+      {/* Delete Credential Confirmation Modal */}
+      <ConfirmDialog
+        isOpen={Boolean(deleteTargetProvider)}
+        title={`Remove ${deleteTargetProvider || ''} API key?`}
+        description="This permanently deletes the encrypted credential from the vault. Sessions configured for this provider will pause until a new verified key is added."
+        confirmLabel="Delete Key"
+        variant="danger"
+        isProcessing={Boolean(deleteTargetProvider && loadingProvider[deleteTargetProvider] === 'deleting')}
+        onConfirm={handleConfirmDelete}
+        onCancel={() => setDeleteTargetProvider(null)}
       />
     </div>
   );
