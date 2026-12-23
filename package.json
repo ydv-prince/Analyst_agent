@@ -1,7 +1,7 @@
 {
   "name": "analyst-agent",
-  "version": "1.0.0",
-  "description": "AI-Assisted Data Analysis Agent built on the MERN stack and Mistral AI",
+  "version": "2.0.0",
+  "description": "Multi-Provider AI Data Analysis Workbench with AES-256-GCM BYOK Vault and Sandboxed Python Execution",
   "private": true,
   "repository": {
     "type": "git",

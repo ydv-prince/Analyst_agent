@@ -1,71 +1,22 @@
-# Verification & Testing Record — Analyst Agent v1.0.0
+# Verification & Production-Readiness Record — Analyst Agent v2.0.0
 
-This document records the exact test suites, execution commands, and verified outcomes for Analyst Agent v1.0.0.
+## 1. Automated Verification Summary (Release Candidate)
 
----
+| Verification Layer | Command | Suites / Scope | Result |
+| :--- | :--- | :--- | :--- |
+| **Production Frontend Build** | `npm run build` | Vite 5 production bundle (`client/dist`, 46 modules) | **PASS** (0 errors) |
+| **Vitest Unit Suites** | `npm run test:vitest` | `dataset.vitest.mjs` (8), `chatService.vitest.mjs` (11), `sandbox.vitest.mjs` (4) | **23 / 23 PASS** |
+| **Offline Server & Client Suites** | `npm run test:offline` | `test_phase2.js` (15), `adapters.test.js` (58), `client/test_phase3.js` (8), `client/test_phase4.js` (8), `client/test_phase3_4.js` (11) | **100 / 100 PASS** |
+| **MongoDB Integration Suites** | `npm run test:server` | `auth.test.js` (13), `keys.test.js` (24), `sessions.test.js` (20), `chat_byok.test.js` (24) on Mongoose 9 | **81 / 81 PASS** |
+| **Live Certification Guard** | `node server/test/live_certification.js` | Verifies opt-in non-execution without `RUN_LIVE_CERTIFICATION=true` | **PASS** (exit 0) |
+| **Playwright Browser E2E & Responsive QA** | Headless Chromium against live Express + MongoDB + Vite | Auth register/logout/login, workflow blueprints, 4-provider selector, CSV upload + Schema/Preview/Sandbox inspector, rename, BYOK modal, ConfirmDialog delete, 6 viewports (`1920`, `1440`, `1366`, `768`, `430`, `375` px) | **18 / 18 PASS** (`0px` overflow across 18 screen×viewport checks, 0 console/page errors) |
+| **Backend Prod Dependency Audit** | `npm --prefix server audit --omit=dev` | Production runtime dependencies (`mongoose@^9.13.6`, `express`, etc.) | **0 vulnerabilities** |
 
-## 1. Test Execution Summary
-
-| Suite | Scope | Target File | Status | Passed | Failed | Skipped |
-| :--- | :--- | :--- | :--- | :---: | :---: | :---: |
-| **Backend Integration** | Express, Mongoose, Schemas, Error Handling | `server/test/test_phase2.js` | **PASS** | 12 | 0 | 1 |
-| **Client Foundation** | Build, Security, Proxy, Contracts, Router | `client/test_phase3.js` | **PASS** | 8 | 0 | 0 |
-| **Client UI & Theme** | Components, Screen Parity, Markdown, State | `client/test_phase4.js` | **PASS** | 8 | 0 | 0 |
-| **Production Build** | Vite Compiler & Asset Generation | `npm run build` | **PASS** | — | — | — |
-| **Runtime Health Check** | Live Express & MongoDB Atlas | `GET /api/health` | **PASS** | — | — | — |
-
-**Total Automated Test Assertions:** **28 Passed, 0 Failed, 1 Skipped**.
+**Total Automated Assertions Verified:** **204 / 204 unit & integration tests + 18 / 18 browser E2E checks**.
 
 ---
 
-## 2. Test Suite Breakdown
+## 2. Verification Boundaries (Local vs. Deployed Production)
 
-### Suite A: Backend Integration (`server/test/test_phase2.js`)
-Command: `node server/test/test_phase2.js`
-
-- **[PASS] 1. MongoDB Connection Handling (Graceful 503):** Middleware intercepts offline database state and returns HTTP 503 `DATABASE_UNAVAILABLE`.
-- **[PASS] 2. Session Creation & Defaults Validation:** Verifies defaults (`agentName: 'Data analyst'`, `model: 'mistral-large-latest'`) and `id` string projection.
-- **[PASS] 3. Message Model Schema & Default Values:** Confirms required `sessionId`, `content`, `role`, and default `isError: false`.
-- **[PASS] 4. Message Role Enum Enforcement:** Rejects unauthorized message roles outside `['user', 'assistant', 'system']`.
-- **[PASS] 5. Chat Controller Payload Validation:** Rejects empty or whitespace-only messages with HTTP 400 `INVALID_MESSAGE_CONTENT`.
-- **[PASS] 6. Session Controller ID Format Validation:** Rejects non-ObjectId strings with HTTP 400 `INVALID_SESSION_ID`.
-- **[PASS] 7. Missing Mistral API Key Handling:** Throws HTTP 500 `CONFIG_MISSING_API_KEY` when `MISTRAL_API_KEY` is undefined or empty.
-- **[PASS] 8. Mistral Authentication Error Handling (Mocked 401):** Classifies HTTP 401 upstream error as `MISTRAL_AUTH_FAILED` and saves error bubble.
-- **[PASS] 9. Mistral Rate Limit Handling (Mocked 429):** Classifies HTTP 429 upstream error as `MISTRAL_RATE_LIMIT`.
-- **[PASS] 10. Successful Response Extraction (Mocked 200):** Extracts choices content and persists assistant message.
-- **[SKIPPED] 11. Live Mistral API Call:** Skipped during automated execution when test environment lacks a funded API key to avoid unmetered charges.
-- **[PASS] 12. Error Handler Credential Redaction:** Verifies regex redaction of Bearer token strings in error responses.
-- **[PASS] 13. HTTP Server Wire Transport & Health Check:** Verifies `/api/health` response schema on a dynamic local port.
-
-### Suite B: Client Foundation (`client/test_phase3.js`)
-Command: `node client/test_phase3.js`
-
-- **[PASS] 1. Production Build Verification:** Verifies `dist/index.html` generation.
-- **[PASS] 2. No Frontend API Key Exposure:** Scans client source files for accidental leaks of `MISTRAL_API_KEY` or raw keys.
-- **[PASS] 3. Vite Proxy Configuration:** Verifies `/api` proxy target matches backend port 5000.
-- **[PASS] 4. Backend CORS Configuration Alignment:** Confirms port 5173 is included in allowed origins.
-- **[PASS] 5. Backend Message Role Filtering:** Confirms client-supplied system messages are filtered before inference.
-- **[PASS] 6. API Client Session Creation Contract:** Confirms `createSession()` returns formatted session entity.
-- **[PASS] 7. API Client Error Handling Contract:** Confirms structured error envelopes are parsed into Error instances.
-- **[PASS] 8. Navigation Foundation:** Confirms zero-dependency stack-based screen state machine.
-
-### Suite C: Client UI & Parity (`client/test_phase4.js`)
-Command: `node client/test_phase4.js`
-
-- **[PASS] 1. Production Build Output Verification:** Confirms asset bundle generation.
-- **[PASS] 2. Screen Component Modules Exports:** Verifies exports of `HomePage`, `ChatPage`, and `SettingsPage`.
-- **[PASS] 3. Home Screen Content & Structural Parity:** Verifies hero title and 2x2 capabilities grid.
-- **[PASS] 4. Chat Screen Content & Structural Parity:** Verifies app bar, message stream container, and input area.
-- **[PASS] 5. Settings Screen Parity & Credential Isolation:** Confirms API key read-only backend status note.
-- **[PASS] 6. Markdown Renderer Syntax Support:** Verifies parsing of headers, bold, italics, inline code, and code fences.
-- **[PASS] 7. App Navigation State Machine:** Verifies transitions between `home`, `chat`, and `settings`.
-- **[PASS] 8. Dark Theme Palette Compliance:** Verifies scaffold (`#0F172A`) and card (`#1E293B`) classes.
-
----
-
-## 3. AI Model Verification Details
-
-- **Configured Model in Source:** `mistral-large-latest` (configured in `server/src/services/mistralService.js`, `server/src/models/Session.js`, and `client/src/pages/HomePage.jsx`).
-- **Account Entitlement Observations:** During live testing, the configured test API account returned HTTP 403 Forbidden when requesting `mistral-large-latest`, indicating account-specific or tier-specific entitlement requirements for that model. In contrast, live requests using `ministral-8b-latest` completed successfully under the same test credentials.
-- **Testing Status:** Automated test suites use mock adapters for provider 401/429/200 scenarios. Live inference verification was skipped during test runs when `MISTRAL_API_KEY` was not configured.
-
+- **Locally Verified:** Cookie & Bearer JWT lifecycle, `tokenVersion` revocation, multi-tenant IDOR prevention, AES-256-GCM envelope encryption + AAD binding + KEK rotation + optimistic concurrency, dataset profiling DoS bounds (`<= 500` cols, `<= 50k` rows, `<= 1M` cells) & prompt-tag neutralization, mocked multi-provider adapter error/safety normalization, and multi-viewport browser UI workflows.
+- **Requires Deployed Environment Verification:** Live upstream LLM API calls with funded provider keys (`RUN_LIVE_CERTIFICATION=true`), live Docker Engine container execution (`analyst-sandbox:latest`), reverse-proxy HTTPS/TLS termination (`TRUST_PROXY`), and MongoDB Atlas backup/failover configuration.

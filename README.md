@@ -1,310 +1,197 @@
-# Analyst Agent — v1.0.0
+# Analyst Agent — v2.0.0
 
-An AI-assisted data analysis web application integrating the Mistral AI API with a decoupled MERN stack and persistent conversation history.
+A multi-tenant, multi-provider AI data analysis workbench with an AES-256-GCM envelope-encrypted Bring Your Own Key (BYOK) vault, deterministic dataset profiling, and network-isolated Docker Python execution.
 
 ---
 
 ## Overview
 
-### Problem Statement
-Exploratory data analysis often involves repetitive tasks: calculating descriptive statistics, diagnosing data cleaning requirements, structuring visual charts, and extracting initial insights. While large language models can assist with these workflows, developers and data practitioners need lightweight, persistent web interfaces that maintain conversation context across sessions without heavy third-party dependencies.
+**Analyst Agent v2.0.0** transforms the v1 single-provider prototype into a full-featured analytical workspace engineered on the MERN stack (MongoDB, Express, React 18, Node.js):
 
-### Solution & Target Users
-**Analyst Agent** provides an interactive web workspace for data analysts, students, and engineers. Users can initiate isolated analysis sessions, submit exploratory questions, receive structured Markdown recommendations, and persist message histories across server restarts in MongoDB Atlas.
-
-### Architectural Rationale
-- **Decoupled Architecture:** The React/Vite client never accesses third-party API credentials directly. All prompt preparation, credential management, and provider communication are isolated within the Express API server.
-- **Fail-Fast Database Circuit Breaker:** The server employs a Mongoose connection gatekeeper (`requireDatabase`) that gracefully responds with HTTP 503 (`DATABASE_UNAVAILABLE`) if MongoDB is unreachable, preventing unhandled promise rejections.
-- **Zero-Dependency Routing:** Client navigation leverages React context synchronized with the browser History API (`window.history.pushState`), eliminating external router packages while preserving browser back/forward capabilities.
+- **Multi-User Authentication & Tenant Isolation:** Cookie-backed (`HttpOnly`, `SameSite=Lax`, `Secure` in production) and `Bearer` JWT authentication with `bcrypt` password hashing, optional Google OAuth 2.0 sign-in, `tokenVersion` session revocation, and strict per-user database/filesystem isolation.
+- **AES-256-GCM Envelope-Encrypted BYOK Vault:** Users supply and manage their own API keys across **Mistral AI**, **OpenAI**, **Google Gemini**, and **Anthropic**. Keys undergo mandatory live upstream verification prior to persistence, are encrypted with per-record 256-bit DEKs wrapped under versioned Master KEKs with AAD (`userId` + `provider`), and never touch browser Web Storage.
+- **Deterministic Dataset Profiler:** Upload `.csv`, `.tsv`, `.json`, or `.ndjson` datasets (up to 10 MB) per session for automatic column type inference, completeness/null auditing, numeric min/mean/max statistics, and sample data grid previews.
+- **Sandboxed Python Execution & Agent Tool Loop:** Both the AI analyst (via bounded multi-turn ```` ```python-exec ```` blocks) and the user (via the interactive Sandbox tab) can execute Python 3.12 (`pandas`, `numpy`, `matplotlib`) inside an ephemeral, network-disabled Docker container with read-only rootfs, strict memory/CPU/PID/file-size limits, and authenticated PNG chart extraction.
+- **Obsidian Precision Workbench UI:** Responsive SaaS interface featuring a collapsible session-history rail, live workspace KPI overview, split-pane analytical conversation stream, collapsible **Schema / Preview / Sandbox / Charts** inspector, one-click table CSV export, and chart lightbox.
 
 ---
 
 ## System Architecture
 
-The following diagram illustrates the component architecture and data flow across client, backend, persistence, and external AI services:
-
 ```mermaid
 graph TD
-    User([User / Browser])
+    User([Analyst / Browser])
 
-    subgraph Client ["Frontend Layer (React 18 + Vite)"]
-        UI["Views: HomePage / ChatPage / SettingsPage"]
-        Context["AgentContext (State Store & Navigation)"]
-        APIClient["API Client (Fetch Service)"]
-        UI --> Context
-        Context --> APIClient
+    subgraph Client ["Frontend Layer (React 18 + Vite + Tailwind)"]
+        AuthUI["AuthPage (Login / Register)"]
+        Shell["AppShell + HomePage / ChatPage / SettingsPage"]
+        Inspector["DatasetInspector (Schema / Preview / Sandbox / Charts)"]
+        Ctx["AgentContext + sessionState (Authoritative State)"]
+        API["Fetch API Client (HttpOnly Cookie Transport)"]
+        AuthUI --> Ctx
+        Shell --> Ctx
+        Inspector --> API
+        Ctx --> API
     end
 
     subgraph Server ["Backend Layer (Node.js + Express 4)"]
-        Router["Express API Router"]
-        Middleware["Middleware: CORS / dbCheck / errorHandler"]
-        Controllers["Controllers: sessionController / chatController"]
-        MistralSvc["Mistral AI Service (mistralService.js)"]
-        
-        Router --> Middleware
-        Middleware --> Controllers
-        Controllers --> MistralSvc
+        SecMW["Security Headers / CSRF Origin / CORS / Rate Limiters"]
+        AuthMW["requireDatabase + requireAuth (JWT + tokenVersion)"]
+        Ctrls["Controllers: auth / key / session / chat"]
+        Vault["BYOK Vault (AES-256-GCM Envelope + AAD)"]
+        Profiler["Dataset Profiler & Storage (CSV/TSV/JSON/NDJSON)"]
+        Registry["AdapterRegistry (Mistral / OpenAI / Gemini / Anthropic)"]
+        Sandbox["DockerSandboxProvider (--network=none, Python 3.12)"]
+
+        SecMW --> AuthMW --> Ctrls
+        Ctrls --> Vault
+        Ctrls --> Profiler
+        Ctrls --> Registry
+        Ctrls --> Sandbox
     end
 
-    subgraph Database ["Persistence Layer (MongoDB Atlas)"]
-        Collections[("MongoDB Collections:<br>• sessions<br>• messages")]
-        Controllers <--> Collections
+    subgraph Persistence ["Persistence Layer"]
+        Mongo[("MongoDB (Mongoose 9)<br>users • apikeys • sessions • messages")]
+        Uploads[("Scoped Disk Storage<br>uploads/userId/sessionId/")]
+        Ctrls <--> Mongo
+        Profiler <--> Uploads
+        Sandbox <--> Uploads
     end
 
-    subgraph Provider ["External AI Provider"]
-        MistralAPI["Mistral AI API<br>(https://api.mistral.ai/v1/chat/completions)"]
-        MistralSvc <--> MistralAPI
+    subgraph Providers ["Upstream LLM APIs"]
+        LLMs["Mistral • OpenAI • Google Gemini • Anthropic"]
+        Registry <--> LLMs
     end
 
-    User <--> UI
-    APIClient <--> Router
+    User <--> Shell
+    API <--> SecMW
 ```
 
-### Request Lifecycle
-1. The user inputs a message in the chat interface.
-2. The client optimistically renders the user message and dispatches `POST /api/chat/completions`.
-3. The Express controller verifies database connectivity, validates input fields, and persists the user message to MongoDB.
-4. The controller retrieves chronological conversation history from MongoDB.
-5. The backend sanitizes history (stripping unauthorized roles), prepends the trusted system prompt, and forwards the payload to Mistral AI via `mistralService.js`.
-6. Upon a successful response, the assistant message is persisted to MongoDB and returned to the client. If an upstream error occurs (e.g. 401, 429), an error message bubble is persisted with `isError: true` and returned with an appropriate HTTP error status.
+### Certified Provider & Model Matrix
 
----
-
-## Application Screenshots
-
-The following screenshots were captured directly from the running v1.0.0 application:
-
-| Landing Dashboard (`HomePage`) | Settings & Credentials (`SettingsPage`) |
-| :---: | :---: |
-| ![Home Screen](docs/screenshots/01_home_screen.png) | ![Settings Screen](docs/screenshots/02_settings_screen.png) |
-| *Hero banner, capabilities overview, and "New Analysis" trigger* | *API credential notice and active model selection tile* |
-
-| Analysis Session (`ChatPage`) | Conversational Interaction |
-| :---: | :---: |
-| ![Chat Screen](docs/screenshots/03_chat_screen.png) | ![Chat Response](docs/screenshots/04_chat_response.png) |
-| *Clean message stream with simulated attachment trigger* | *Live conversation turn rendering structured analytical guidance* |
-
----
-
-## Key Features
-
-- **Conversational Data Analysis:** Submit natural language prompts to explore datasets, discuss cleaning techniques, and structure analytical workflows.
-- **Persistent Sessions & Messages:** Session metadata and chronological message records are stored in MongoDB Atlas and survive backend restarts.
-- **Upstream Resilience & Error Handling:** Comprehensive error classification for missing credentials, invalid session IDs, network timeouts, and provider rate limits.
-- **Custom Markdown Rendering:** Built-in zero-dependency parser rendering headers, bold text, bullet points, blockquotes, inline code, and syntax blocks.
-- **Stack-Based Browser Navigation:** Seamless transitions between Home, Chat, and Settings synchronized with browser back/forward buttons.
-- **Unified Dark Theme:** Responsive UI styled with Tailwind CSS conforming to a slate/indigo palette.
-
----
-
-## Technology Stack
-
-| Layer | Technologies | Purpose |
+| Provider | Certified Active Model | Upstream Auth Transport |
 | :--- | :--- | :--- |
-| **Frontend** | React 18, Vite 5, Tailwind CSS 3 | Single-page application, build tooling, dark theme |
-| **Backend** | Node.js (v20+ / v24), Express 4 | RESTful API server, middleware, error handling |
-| **Database** | MongoDB Atlas, Mongoose 8 | Document persistence, schemas, compound indexes |
-| **AI Integration** | Mistral AI REST API, native `fetch` | LLM completions (`mistral-large-latest` default) |
-| **Testing** | Node.js Native Test Runner (`assert`) | 28 automated tests across backend, client, and UI |
+| **Mistral AI** | `mistral-large-latest` | `Authorization: Bearer` |
+| **OpenAI** | `gpt-4o` | `Authorization: Bearer` |
+| **Google Gemini** | `gemini-4-carbon` | `x-goog-api-key` header (zero URL query secrets) |
+| **Anthropic** | `claude-sonnet-5-5` | `x-api-key` header + `anthropic-version` |
 
 ---
 
-## Project Structure
+## API Endpoint Summary
 
-```text
-Analyst_Agent/
-├── .gitignore                     # Repository ignore patterns (protects .env variants)
-├── package.json                   # Root workspace scripts and repository metadata
-├── CONTRIBUTING.md                # Development guidelines and branch isolation policy
-├── README.md                      # Primary project documentation
-├── docs/                          # Detailed engineering documentation
-│   ├── api/
-│   │   └── endpoints.md           # Complete REST API specification
-│   ├── architecture/
-│   │   └── system-design.md       # Architecture diagrams and schema models
-│   ├── deployment/
-│   │   └── render-guide.md        # Render free-tier hosting blueprint
-│   ├── screenshots/               # Verified application screenshot gallery
-│   │   ├── 01_home_screen.png
-│   │   ├── 02_settings_screen.png
-│   │   ├── 03_chat_screen.png
-│   │   └── 04_chat_response.png
-│   └── testing/
-│       └── verification.md        # Test suite audit and execution record
-├── client/                        # React 18 + Vite frontend workspace
-│   ├── index.html                 # HTML entry point with dark theme class
-│   ├── vite.config.js             # Vite configuration with /api backend proxy
-│   ├── tailwind.config.js         # Palette colors (brand-primary, scaffold, card)
-│   ├── test_phase3.js             # Client foundation and security tests
-│   ├── test_phase4.js             # Client UI parity and renderer tests
-│   └── src/
-│       ├── main.jsx               # React DOM root mounting
-│       ├── App.jsx                # Application root and router switch
-│       ├── context/               # AgentContext state store
-│       ├── pages/                 # HomePage, ChatPage, SettingsPage
-│       ├── components/            # Icons, MarkdownRenderer
-│       └── services/              # API HTTP client
-└── server/                        # Node.js + Express backend workspace
-    ├── .env.example               # Environment template with placeholders
-    ├── test/
-    │   └── test_phase2.js         # Backend integration and security test suite
-    └── src/
-        ├── server.js              # Express app bootstrap, CORS, and health check
-        ├── config/db.js           # Mongoose connection configuration
-        ├── middleware/            # dbCheck (503 circuit breaker), errorHandler
-        ├── models/                # Session and Message Mongoose schemas
-        ├── routes/                # sessionRoutes, chatRoutes
-        ├── controllers/           # sessionController, chatController
-        └── services/              # mistralService (AI completion engine)
-```
+| Method | Endpoint | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/health` | Public | Service status, MongoDB state, and supported BYOK providers |
+| `POST` | `/api/auth/register` | Public | Register local analyst account and set `HttpOnly` auth cookie |
+| `POST` | `/api/auth/login` | Public | Authenticate local user and set `HttpOnly` auth cookie |
+| `POST` | `/api/auth/google` | Public | Authenticate via verified Google OAuth ID token |
+| `POST` | `/api/auth/logout` | Optional | Increment `tokenVersion` (revoke active JWTs) and clear cookie |
+| `GET` | `/api/auth/me` | Required | Retrieve authenticated user profile |
+| `GET` | `/api/keys` | Required | List masked BYOK credential metadata and validation statuses |
+| `POST` | `/api/keys/:provider` | Required | Verify live with provider and store AES-256-GCM encrypted key |
+| `POST` | `/api/keys/:provider/validate` | Required | Re-verify stored provider credential with optimistic concurrency |
+| `DELETE` | `/api/keys/:provider` | Required | Permanently delete stored provider credential |
+| `POST` | `/api/keys/rotate` | Required | Re-wrap user DEKs to a newer Master KEK version |
+| `GET` | `/api/sessions` | Required | List paginated analysis sessions owned by the user |
+| `POST` | `/api/sessions` | Required | Create a new session (optionally bound to a verified provider/model) |
+| `GET` | `/api/sessions/:id` | Required | Retrieve session metadata, dataset summary, and message history |
+| `PATCH` | `/api/sessions/:id` | Required | Update session title or authoritative provider/model binding |
+| `DELETE` | `/api/sessions/:id` | Required | Delete session and cascade-remove messages, dataset, and charts |
+| `DELETE` | `/api/sessions/:id/messages` | Required | Clear conversation messages while preserving the session |
+| `POST` | `/api/sessions/:id/dataset` | Required | Upload and profile `.csv`, `.tsv`, `.json`, or `.ndjson` (<= 10 MB) |
+| `DELETE` | `/api/sessions/:id/dataset` | Required | Detach and delete the session's dataset file |
+| `POST` | `/api/sessions/:id/execute` | Required | Execute Python code inside the isolated Docker sandbox |
+| `GET` | `/api/sessions/:id/artifacts/:filename` | Required | Stream session-scoped generated PNG chart artifact |
+| `POST` | `/api/chat/completions` | Required | Run BYOK inference + bounded `python-exec` tool loop |
+
+*See [API Reference](docs/api/endpoints.md) and [System Architecture](docs/architecture/system-design.md) for complete schemas and security contracts.*
 
 ---
 
-## AI Inference & Model Verification
-
-- **Configured Model:** The codebase configures `mistral-large-latest` by default across server defaults (`server/src/services/mistralService.js`, `server/src/models/Session.js`) and client session initiation (`client/src/pages/HomePage.jsx`).
-- **Account Entitlement Observations:** During live integration testing, the configured test API account returned HTTP 403 Forbidden when requesting `mistral-large-latest`, indicating that access to this model depends on specific account entitlements or plan tiers. Live requests using smaller models (such as `ministral-8b-latest`) completed successfully under the same test credentials.
-- **Prompt Templating:** The server prepends a fixed system prompt (`SYSTEM_PROMPT`) defining the assistant's analytical scope and filters user conversation history to prevent prompt overriding.
-- **Timeout Management:** All inference calls are gated by a 60-second `AbortSignal.timeout(60000)` to ensure backend workers do not hang on degraded connections.
-
----
-
-## API Summary
-
-| Method | Endpoint | Description |
-| :--- | :--- | :--- |
-| `GET` | `/api/health` | Service status, MongoDB connection state, and key configuration check |
-| `POST` | `/api/sessions` | Create a new analysis session entity |
-| `GET` | `/api/sessions/:id` | Retrieve session details and chronological message history |
-| `DELETE` | `/api/sessions/:id/messages` | Clear conversation messages for a session (preserves session) |
-| `POST` | `/api/chat/completions` | Dispatch user prompt, persist message, query Mistral, persist response |
-
-*For complete request schemas, response examples, and validation rules, see the [API Reference](docs/api/endpoints.md).*
-
----
-
-## Installation & Setup
+## Installation & Local Setup
 
 ### Prerequisites
-- [Node.js](https://nodejs.org/) v20.x or v24.x LTS
-- [npm](https://www.npmjs.com/) v10.x+
-- A [MongoDB Atlas](https://www.mongodb.com/atlas) connection URI or local MongoDB instance
-- A [Mistral AI](https://console.mistral.ai/) API key
+- **Node.js** v20.x or v22/v24 LTS and **npm** v10+
+- **MongoDB** (local instance on `127.0.0.1:27017` or MongoDB Atlas URI)
+- **Docker Engine** *(optional locally for non-sandbox flows; required for live Python code execution and chart generation)*
+- At least one API key from Mistral AI, OpenAI, Google Gemini, or Anthropic
 
-### Step 1: Clone the Repository
-```powershell
+### 1. Clone & Install Dependencies
+```bash
 git clone https://github.com/ydv-prince/Analyst_agent.git
 cd Analyst_agent
-```
 
-### Step 2: Install Dependencies
-```powershell
-# Install server dependencies
-cd server
 npm install
-cd ..
-
-# Install client dependencies
-cd client
-npm install
-cd ..
+npm --prefix server install
+npm --prefix client install
 ```
 
-### Step 3: Configure Environment Variables
-Create a `.env` file in the `server/` directory:
-```powershell
-cp server/.env.example server/.env
+### 2. Build the Python Sandbox Image (Optional for Local UI, Required for Code Execution)
+```bash
+docker build -t analyst-sandbox:latest docker/sandbox
 ```
 
-Edit `server/.env` with your actual settings:
+### 3. Configure Environment Variables
+Copy `server/.env.example` to `server/.env` and configure your secrets:
+
 ```env
+NODE_ENV=development
 PORT=5000
 CLIENT_URL=http://localhost:5173
-MONGODB_URI=mongodb://localhost:27017/analyst_agent
-MISTRAL_API_KEY=your_mistral_api_key_here
+MONGODB_URI=mongodb://127.0.0.1:27017/analyst_agent
+JWT_SECRET=replace_with_at_least_32_bytes_of_random_entropy
+JWT_TTL_SECONDS=86400
+ENCRYPTION_MASTER_KEY=replace_with_64_hex_chars_from_openssl_rand_hex_32
+# Optional:
+# TRUST_PROXY=1
+# GOOGLE_CLIENT_ID=your_google_oauth_client_id
+# SANDBOX_DOCKER_IMAGE=analyst-sandbox:latest
 ```
 
-### Step 4: Run the Application
-Open two separate terminal windows:
+> **Production Fail-Closed Policy:** When `NODE_ENV` is `production` or `staging`, startup immediately aborts if `JWT_SECRET` (< 32 bytes or left as the example placeholder) or `ENCRYPTION_MASTER_KEY` (not 64 hex chars or left as the dev fallback) is missing or insecure.
 
-**Terminal 1 (Backend Server):**
-```powershell
+### 4. Start Development Servers
+```bash
+# Terminal 1 — Express API (:5000)
 npm run server
-```
 
-**Terminal 2 (Frontend Client):**
-```powershell
+# Terminal 2 — Vite React Workbench (:5173)
 npm run client
 ```
 
-Navigate to `http://localhost:5173/` in your browser.
+Open `http://localhost:5173`, create a local analyst account, add a verified provider API key under **Vault & Settings**, and start an analysis session.
 
 ---
 
-## Automated Verification & Testing
+## Testing & Verification
 
-Analyst Agent includes automated test suites covering backend API contracts, schema validation, client contracts, and UI parity.
-
-Run all test suites from the root directory:
-```powershell
-npm test
+```bash
+npm run build          # Compile production client bundle (client/dist)
+npm run test:vitest    # Run Vitest unit suites (dataset profiler, chatService, sandbox)
+npm run test:offline   # Run offline backend, universal adapter, and client suites
+npm run test:server    # Run all server suites including MongoDB integration tests
+npm test               # Run all server + client suites
 ```
 
-### Verified Test Breakdown
-```text
-> analyst-agent@1.0.0 test
-> node server/test/test_phase2.js && node client/test_phase3.js && node client/test_phase4.js
-
-======================================================================
-PHASE 2 BACKEND TEST SUITE: 12 PASSED, 0 FAILED (1 SKIPPED LIVE CALL)
-======================================================================
-PHASE 3 FRONTEND & STATE INTEGRATION TEST SUITE: 8 PASSED, 0 FAILED
-======================================================================
-PHASE 4 UI REPLICATION & INTEGRATION TEST SUITE: 8 PASSED, 0 FAILED
-======================================================================
-TOTAL: 28 PASSED, 0 FAILED across 3 test suites
+Opt-in live provider certification (never invoked automatically in CI):
+```bash
+RUN_LIVE_CERTIFICATION=true LIVE_MISTRAL_API_KEY="..." node server/test/live_certification.js
 ```
 
-To run individual suites:
-```powershell
-npm run test:server    # Backend integration tests
-npm run test:client    # Client integration and UI tests
-npm run build          # Production frontend build validation
-```
-
-*For complete test execution logs, see [Verification Record](docs/testing/verification.md).*
+*See [Verification Record](docs/testing/verification.md) and [CHANGELOG.md](CHANGELOG.md) for full v2.0.0 audit metrics.*
 
 ---
 
-## Deployment
+## Production Deployment & Known Limitations
 
-Analyst Agent is structured for deployment on cloud platforms such as Render. The client builds into a static directory (`client/dist`), while the backend runs as an Express Web Service connecting to MongoDB Atlas.
-
-*For complete deployment instructions, see the [Render Deployment Guide](docs/deployment/render-guide.md).*
-
----
-
-## Scope & Known Limitations (v1.0.0)
-
-- **Anonymous Sessions:** Analyst Agent v1.0.0 is an anonymous, single-tenant application. It does not include multi-user login, registration, or tenant data isolation (multi-user authentication is part of the v2 roadmap).
-- **Single Provider Configuration:** v1.0.0 supports Mistral AI via server-side environment variables. It does not provide a dynamic multi-provider Bring Your Own Key (BYOK) vault.
-- **Simulated Attachments:** The attachment selector in the chat view populates an analysis prompt referencing the chosen filename; it does not parse binary CSV/Excel spreadsheets on the server.
-- **Provider Account Entitlements:** Live chat completions require an active Mistral API key with entitlement to access the configured model (`mistral-large-latest`). During verification, the test account received HTTP 403 when invoking `mistral-large-latest`.
-
----
-
-## Future Roadmap (v2.0.0)
-
-The active `v2` development branch builds upon this foundation to introduce:
-- **Multi-User Identity:** JWT authentication and Google OAuth 2.0 with session security.
-- **Secure BYOK Vault:** Envelope-encrypted storage (AES-256-GCM) for user-supplied API keys.
-- **Universal Multi-Provider Support:** Dynamic adapters for Google Gemini, OpenAI, and Anthropic Claude.
-- **Multi-Tenant Data Isolation:** User-owned conversation histories with strict access control.
+- **Deployment Blueprint:** See [Deployment Guide](docs/deployment/render-guide.md) for environment configuration, HTTPS reverse-proxy (`TRUST_PROXY`), and Docker sandbox hosting requirements.
+- **Docker Sandbox Host Requirement:** Standard static/PaaS Node containers without access to a Docker daemon will return `503 SANDBOX_UNAVAILABLE` on Python execution while keeping chat and dataset profiling operational. Deploy the backend on a VM/host with Docker Engine (and `analyst-sandbox:latest` built) to enable live Python execution.
+- **Process-Local Rate Limiters:** Rate limiters and active session locks use bounded in-memory Maps suitable for single-instance deployments; horizontal multi-replica deployments should use a shared Redis backing store.
+- **Email Verification:** Local `/api/auth/register` does not yet send verification emails; public deployments enabling Google OAuth alongside open registration should add email ownership verification.
 
 ---
 
 ## License
 
-This project is licensed under the terms of the [MIT License](LICENSE).
-
-
+Released under the [MIT License](LICENSE).

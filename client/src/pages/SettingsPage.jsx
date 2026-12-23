@@ -500,7 +500,7 @@ export function SettingsPage() {
               <div className="mt-3 space-y-2 text-xs">
                 <div className="flex items-center justify-between">
                   <span className="text-ink-secondary">Version</span>
-                  <span className="font-mono font-semibold text-ink-primary">1.0.0</span>
+                  <span className="font-mono font-semibold text-ink-primary">2.0.0</span>
                 </div>
                 <div className="flex items-center justify-between">
                   <span className="text-ink-secondary">Architecture</span>

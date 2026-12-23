@@ -141,7 +141,7 @@ async function runTests() {
     assert.ok(settingsSrc.includes('Advanced Reasoning'), 'Must contain Advanced Reasoning toggle');
     assert.ok(settingsSrc.includes('Streaming Responses'), 'Must contain Streaming Responses toggle');
     assert.ok(settingsSrc.includes('About'), 'Must contain About header');
-    assert.ok(settingsSrc.includes('1.0.0'), 'Must display Version 1.0.0');
+    assert.ok(settingsSrc.includes('2.0.0'), 'Must display Version 2.0.0');
     assert.ok(settingsSrc.includes('Save Configuration'), 'Must contain Save Configuration button');
     assert.ok(settingsSrc.includes('Settings saved successfully'), 'Must confirm save with success toast');
     assert.ok(settingsSrc.includes('ConfirmDialog'), 'Must replace native window.confirm with accessible ConfirmDialog');
