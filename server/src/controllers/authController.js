@@ -43,12 +43,25 @@ export async function register(req, res, next) {
     }
 
     const passwordHash = await User.hashPassword(password);
-    const user = await User.create({
-      email: normalizedEmail,
-      passwordHash,
-      displayName: displayName && typeof displayName === 'string' && displayName.trim() ? displayName.trim() : 'Data Analyst',
-      authProvider: 'local'
-    });
+    let user;
+    try {
+      user = await User.create({
+        email: normalizedEmail,
+        passwordHash,
+        displayName: displayName && typeof displayName === 'string' && displayName.trim() ? displayName.trim() : 'Data Analyst',
+        authProvider: 'local'
+      });
+    } catch (createErr) {
+      if (createErr?.code === 11000) {
+        return res.status(409).json({
+          error: {
+            code: 'EMAIL_ALREADY_EXISTS',
+            message: 'An account with this email address already exists.'
+          }
+        });
+      }
+      throw createErr;
+    }
 
     const token = generateToken(user);
     setAuthCookie(res, token);
@@ -206,22 +219,35 @@ export async function googleAuth(req, res, next) {
     user = await User.findOne({ email: normalizedEmail });
 
     if (user) {
-      // Link Google ID to existing verified account
+      // Link Google ID to existing verified account and rotate tokenVersion to revoke prior local sessions
       user.googleId = googleId;
       user.authProvider = user.passwordHash ? 'both' : 'google';
+      user.tokenVersion = (Number.isInteger(user.tokenVersion) ? user.tokenVersion : 0) + 1;
       if (picture && !user.avatarUrl) {
         user.avatarUrl = picture;
       }
       await user.save();
     } else {
       // Create new account for verified Google user
-      user = await User.create({
-        email: normalizedEmail,
-        googleId,
-        displayName: name && typeof name === 'string' && name.trim() ? name.trim() : 'Data Analyst',
-        avatarUrl: picture || null,
-        authProvider: 'google'
-      });
+      try {
+        user = await User.create({
+          email: normalizedEmail,
+          googleId,
+          displayName: name && typeof name === 'string' && name.trim() ? name.trim() : 'Data Analyst',
+          avatarUrl: picture || null,
+          authProvider: 'google'
+        });
+      } catch (createErr) {
+        if (createErr?.code === 11000) {
+          return res.status(409).json({
+            error: {
+              code: 'EMAIL_ALREADY_EXISTS',
+              message: 'An account with this email address already exists. Please retry sign-in.'
+            }
+          });
+        }
+        throw createErr;
+      }
     }
 
     const token = generateToken(user);

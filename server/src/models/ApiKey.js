@@ -73,11 +73,10 @@ apiKeySchema.index({ userId: 1, provider: 1 }, { unique: true });
 
 // Ensure newly created records explicitly receive aadVersion 'v1'
 // while preserving undefined on unmigrated legacy records hydrated from MongoDB
-apiKeySchema.pre('validate', function (next) {
+apiKeySchema.pre('validate', function () {
   if (this.isNew && !this.aadVersion) {
     this.aadVersion = 'v1';
   }
-  next();
 });
 
 /**

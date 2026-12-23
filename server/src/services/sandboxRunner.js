@@ -91,8 +91,13 @@ export function buildDockerArgs({
     '--tmpfs',
     '/tmp:rw,noexec,nosuid,size=64m',
     '--memory=256m',
+    '--memory-swap=256m',
     '--cpus=0.5',
     '--pids-limit=64',
+    '--ulimit',
+    'fsize=10485760:10485760',
+    '--ulimit',
+    'nofile=64:64',
     '--cap-drop=ALL',
     '--security-opt=no-new-privileges',
     '--user',
@@ -135,16 +140,21 @@ export class DockerSandboxProvider {
     try {
       await fs.mkdir(outDir, { recursive: true });
       await fs.writeFile(scriptPath, code, 'utf8');
+      // Ensure container UID 1000 can write /out and read /work/script.py even if host Node UID differs
+      await fs.chmod(outDir, 0o777).catch(() => {});
+      await fs.chmod(scriptPath, 0o644).catch(() => {});
 
+      const resolvedImage = process.env.SANDBOX_DOCKER_IMAGE || SANDBOX_IMAGE;
       const args = buildDockerArgs({
         containerName,
         scriptPath,
         outDir,
         datasetPath,
-        image: SANDBOX_IMAGE
+        image: resolvedImage
       });
 
       const startedAt = Date.now();
+      let cleanupPromise = null;
       const execResult = await new Promise((resolve, reject) => {
         const child = spawn('docker', args, {
           stdio: ['ignore', 'pipe', 'pipe'],
@@ -188,16 +198,19 @@ export class DockerSandboxProvider {
         const timer = setTimeout(() => {
           timedOut = true;
           child.kill('SIGKILL');
-          // Best-effort force remove container so nothing lingers on timeout
-          try {
-            const killer = spawn('docker', ['rm', '-f', containerName], {
-              stdio: 'ignore',
-              windowsHide: true
-            });
-            killer.on('error', () => {});
-          } catch {
-            // ignore cleanup errors
-          }
+          // Force remove container and track completion so outDir/tempDir are not raced
+          cleanupPromise = new Promise((done) => {
+            try {
+              const killer = spawn('docker', ['rm', '-f', containerName], {
+                stdio: 'ignore',
+                windowsHide: true
+              });
+              killer.on('error', () => done());
+              killer.on('close', () => done());
+            } catch {
+              done();
+            }
+          });
         }, timeoutMs);
 
         child.on('error', (err) => {
@@ -243,7 +256,11 @@ export class DockerSandboxProvider {
         });
       });
 
-      // Collect up to MAX_ARTIFACTS valid PNG outputs
+      if (cleanupPromise) {
+        await cleanupPromise;
+      }
+
+      // Collect up to MAX_ARTIFACTS valid PNG outputs, strictly rejecting symlinks
       const outEntries = (await fs.readdir(outDir).catch(() => []))
         .filter((name) => name.toLowerCase().endsWith('.png'))
         .sort()
@@ -252,8 +269,8 @@ export class DockerSandboxProvider {
       const rawArtifacts = [];
       for (const name of outEntries) {
         const filePath = path.join(outDir, name);
-        const stat = await fs.stat(filePath).catch(() => null);
-        if (!stat || !stat.isFile() || stat.size > MAX_ARTIFACT_BYTES) continue;
+        const stat = await fs.lstat(filePath).catch(() => null);
+        if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_ARTIFACT_BYTES) continue;
         const buffer = await fs.readFile(filePath).catch(() => null);
         if (isValidPngBuffer(buffer)) {
           rawArtifacts.push({ buffer });

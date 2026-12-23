@@ -2,6 +2,8 @@ node_modules/
 dist/
 server/uploads/
 .env
+.env.*
+!.env.example
+!server/.env.example
 .DS_Store
 *.log
-

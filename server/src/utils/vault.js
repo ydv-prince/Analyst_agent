@@ -42,11 +42,16 @@ export function getKek(version = 1) {
     if (!HEX_KEY_REGEX.test(trimmed)) {
       throw new Error(`Invalid master encryption key for version ${vNum}: must be exactly 64 hexadecimal characters (32 bytes).`);
     }
+    const env = String(process.env.NODE_ENV || '').trim().toLowerCase();
+    if ((env === 'production' || env === 'prod' || env === 'staging') && trimmed.toLowerCase() === DEV_FALLBACK_KEK) {
+      throw new Error(`CRITICAL: Master encryption key for version ${vNum} must not use the development fallback key in production environment.`);
+    }
     return Buffer.from(trimmed, 'hex');
   }
 
   // Key is absent
-  if (process.env.NODE_ENV === 'production') {
+  const env = String(process.env.NODE_ENV || '').trim().toLowerCase();
+  if (env === 'production' || env === 'prod' || env === 'staging') {
     const keyHint = vNum === 1 ? 'ENCRYPTION_MASTER_KEY_V1 or ENCRYPTION_MASTER_KEY' : versionedEnvName;
     throw new Error(`CRITICAL: Master encryption key missing for version ${vNum} (set ${keyHint}) in production environment.`);
   }

@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
@@ -19,13 +21,28 @@ dotenv.config();
 
 const app = express();
 app.disable('x-powered-by');
+
+// Configure Express trust proxy when deployed behind a reverse proxy (e.g. TRUST_PROXY=1 or loopback)
+if (process.env.TRUST_PROXY !== undefined && String(process.env.TRUST_PROXY).trim() !== '') {
+  const rawTrust = String(process.env.TRUST_PROXY).trim();
+  if (/^\d+$/.test(rawTrust)) {
+    app.set('trust proxy', Number(rawTrust));
+  } else if (rawTrust !== 'true') {
+    app.set('trust proxy', rawTrust);
+  }
+}
+
 const PORT = process.env.PORT || 5000;
-const CLIENT_URL = process.env.CLIENT_URL || 'http://localhost:5173';
+const isProduction = process.env.NODE_ENV === 'production';
+
+const configuredOrigins = String(process.env.CLIENT_URL || '')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
 
 const allowedOrigins = [
-  'http://localhost:5173',
-  'http://localhost:3000',
-  ...(process.env.CLIENT_URL ? [process.env.CLIENT_URL] : [])
+  ...(!isProduction ? ['http://localhost:5173', 'http://localhost:3000'] : []),
+  ...configuredOrigins
 ];
 
 // Security Middleware: Response headers, cookies, CSRF origin check, CORS, JSON parser
@@ -108,8 +125,12 @@ const startServer = async () => {
   });
 };
 
-// Auto-start server only when executed directly (not during testing imports)
-if (process.env.NODE_ENV !== 'test') {
+// Auto-start server only when executed directly as entrypoint (never on test imports)
+const isDirectRun =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectRun && process.env.NODE_ENV !== 'test') {
   startServer();
 }
 

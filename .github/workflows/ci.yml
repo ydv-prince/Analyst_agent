@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
@@ -18,8 +21,12 @@ jobs:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: |
+            package-lock.json
             server/package-lock.json
             client/package-lock.json
+
+      - name: Install root test dependencies
+        run: npm ci
 
       - name: Install server dependencies
         run: npm --prefix server ci
@@ -30,6 +37,9 @@ jobs:
       - name: Build client
         run: npm run build
 
+      - name: Run Vitest unit suites
+        run: npm run test:vitest
+
       - name: Run offline server and client test suites
         run: npm run test:offline
 
@@ -38,5 +48,5 @@ jobs:
         env:
           MONGODB_URI: ${{ secrets.MONGODB_URI }}
           JWT_SECRET: ${{ secrets.JWT_SECRET || 'ci_test_jwt_secret_at_least_32_bytes_long_0001' }}
-          ENCRYPTION_MASTER_KEY: ${{ secrets.ENCRYPTION_MASTER_KEY || '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' }}
+          ENCRYPTION_MASTER_KEY: ${{ secrets.ENCRYPTION_MASTER_KEY || '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff' }}
         run: npm run test:server

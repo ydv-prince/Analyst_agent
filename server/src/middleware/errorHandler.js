@@ -25,6 +25,11 @@ export function errorHandler(err, req, res, next) {
     message = message.replace(/mstrl_[A-Za-z0-9_-]{16,}/g, '[REDACTED_API_KEY]');
   }
 
+  // In production, never disclose raw internal exception messages for 5xx errors
+  if (status >= 500 && process.env.NODE_ENV === 'production') {
+    message = 'An unexpected internal server error occurred.';
+  }
+
   res.status(status).json({
     error: {
       code,

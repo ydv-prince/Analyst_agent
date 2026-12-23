@@ -226,11 +226,22 @@ async function runKeysTestSuite() {
       const prevKeyV5 = process.env.ENCRYPTION_MASTER_KEY_V5;
 
       try {
-        // 5A: Valid V1 key validation
+        // 5A: Valid V1 key validation (non-fallback 64-hex key)
         process.env.NODE_ENV = 'production';
-        process.env.ENCRYPTION_MASTER_KEY_V1 = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+        process.env.ENCRYPTION_MASTER_KEY_V1 = '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff';
         delete process.env.ENCRYPTION_MASTER_KEY_V2;
         assertKekConfig(); // Must succeed
+
+        // 5A-2: Production explicitly rejects the publicly known DEV_FALLBACK_KEK
+        process.env.ENCRYPTION_MASTER_KEY_V1 = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+        let rejectedDevFallbackKek = false;
+        try {
+          assertKekConfig();
+        } catch (e) {
+          rejectedDevFallbackKek = e.message.includes('development fallback key');
+        }
+        assert.strictEqual(rejectedDevFallbackKek, true, 'Production must reject DEV_FALLBACK_KEK');
+        process.env.ENCRYPTION_MASTER_KEY_V1 = '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff';
 
         // 5B: Valid V1 and V2 keys validation
         process.env.ENCRYPTION_MASTER_KEY_V2 = 'aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899';
@@ -282,7 +293,7 @@ async function runKeysTestSuite() {
         assert.strictEqual(startupFailed, true, 'assertKekConfig() must fail in production without valid key');
 
         // 5F: Version-specific KEK resolution (No silent fallback from v2 to v1)
-        process.env.ENCRYPTION_MASTER_KEY_V1 = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+        process.env.ENCRYPTION_MASTER_KEY_V1 = '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff';
         delete process.env.ENCRYPTION_MASTER_KEY_V2;
         let caughtSilentFallback = false;
         try {

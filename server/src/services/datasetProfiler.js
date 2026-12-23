@@ -1,6 +1,10 @@
 export const MAX_DATASET_SUMMARY_CHARS = 4000;
+export const MAX_PROFILE_COLUMNS = 500;
+export const MAX_PROFILE_ROWS = 50000;
+export const MAX_PROFILE_CELLS = 1000000;
 const MAX_SAMPLE_ROWS = 5;
 const MAX_CELL_PREVIEW_CHARS = 80;
+const MAX_COLUMN_NAME_CHARS = 120;
 
 function createProfilerError(message) {
   const err = new Error(message);
@@ -10,7 +14,23 @@ function createProfilerError(message) {
 }
 
 /**
+ * Strips control characters, line breaks, and prompt boundary tags so untrusted
+ * filenames, headers, or cell values cannot escape <dataset_summary> framing.
+ */
+function sanitizeSummaryText(raw, maxChars = MAX_CELL_PREVIEW_CHARS) {
+  const singleLine = String(raw ?? '')
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/<\/?\s*dataset_summary\s*>/gi, '[redacted_tag]')
+    .trim();
+  if (maxChars > 0 && singleLine.length > maxChars) {
+    return `${singleLine.slice(0, Math.max(0, maxChars - 3))}...`;
+  }
+  return singleLine;
+}
+
+/**
  * RFC-4180 quote-aware delimiter-separated parser (handles \r\n, \n, escaped "" quotes).
+ * Enforces hard column, row, and cell ceilings to prevent event-loop freeze or heap OOM.
  */
 function parseDelimitedRecords(text, delimiter) {
   const rows = [];
@@ -19,6 +39,20 @@ function parseDelimitedRecords(text, delimiter) {
   let inQuotes = false;
 
   const normalized = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+
+  const pushRow = (row) => {
+    if (rows.length === 0 && row.length > MAX_PROFILE_COLUMNS) {
+      throw createProfilerError(
+        `Dataset exceeds maximum supported column count (${MAX_PROFILE_COLUMNS}).`
+      );
+    }
+    if (rows.length > MAX_PROFILE_ROWS) {
+      throw createProfilerError(
+        `Dataset exceeds maximum supported row count for profiling (${MAX_PROFILE_ROWS}).`
+      );
+    }
+    rows.push(row);
+  };
 
   for (let i = 0; i < normalized.length; i++) {
     const ch = normalized[i];
@@ -43,15 +77,20 @@ function parseDelimitedRecords(text, delimiter) {
     } else if (ch === delimiter) {
       currentRow.push(currentField);
       currentField = '';
+      if (currentRow.length > MAX_PROFILE_COLUMNS) {
+        throw createProfilerError(
+          `Dataset exceeds maximum supported column count (${MAX_PROFILE_COLUMNS}).`
+        );
+      }
     } else if (ch === '\r' && next === '\n') {
       currentRow.push(currentField);
-      rows.push(currentRow);
+      pushRow(currentRow);
       currentRow = [];
       currentField = '';
       i++;
     } else if (ch === '\n' || ch === '\r') {
       currentRow.push(currentField);
-      rows.push(currentRow);
+      pushRow(currentRow);
       currentRow = [];
       currentField = '';
     } else {
@@ -65,7 +104,7 @@ function parseDelimitedRecords(text, delimiter) {
 
   if (currentField.length > 0 || currentRow.length > 0) {
     currentRow.push(currentField);
-    rows.push(currentRow);
+    pushRow(currentRow);
   }
 
   const nonEmptyRows = rows.filter((r) => r.some((cell) => cell.trim() !== ''));
@@ -74,18 +113,30 @@ function parseDelimitedRecords(text, delimiter) {
   }
 
   const headers = nonEmptyRows[0].map((h, idx) => {
-    const trimmed = String(h || '').trim();
-    return trimmed || `column_${idx + 1}`;
+    const cleaned = sanitizeSummaryText(h, MAX_COLUMN_NAME_CHARS);
+    return cleaned || `column_${idx + 1}`;
   });
 
   if (headers.length === 0) {
     throw createProfilerError('Dataset contains zero columns.');
   }
 
+  const dataRowCount = nonEmptyRows.length - 1;
+  if (dataRowCount > MAX_PROFILE_ROWS) {
+    throw createProfilerError(
+      `Dataset exceeds maximum supported row count for profiling (${MAX_PROFILE_ROWS}).`
+    );
+  }
+  if (dataRowCount * headers.length > MAX_PROFILE_CELLS) {
+    throw createProfilerError(
+      `Dataset exceeds maximum supported cell volume for profiling (${MAX_PROFILE_CELLS} cells).`
+    );
+  }
+
   const records = [];
   for (let r = 1; r < nonEmptyRows.length; r++) {
     const row = nonEmptyRows[r];
-    const obj = {};
+    const obj = Object.create(null);
     for (let c = 0; c < headers.length; c++) {
       obj[headers[c]] = row[c] !== undefined ? row[c].trim() : '';
     }
@@ -112,18 +163,45 @@ function normalizeJsonRecords(parsed) {
     throw createProfilerError('JSON dataset must contain at least one record object.');
   }
 
-  const headerSet = new Set();
-  for (const row of objectItems) {
-    for (const key of Object.keys(row)) {
-      if (key.trim()) headerSet.add(key);
-    }
+  if (objectItems.length > MAX_PROFILE_ROWS) {
+    throw createProfilerError(
+      `Dataset exceeds maximum supported row count for profiling (${MAX_PROFILE_ROWS}).`
+    );
   }
+
+  const headerSet = new Set();
+  const normalizedRecords = [];
+
+  for (const row of objectItems) {
+    const safeRow = Object.create(null);
+    for (const key of Object.keys(row)) {
+      const cleanedKey = sanitizeSummaryText(key, MAX_COLUMN_NAME_CHARS);
+      if (!cleanedKey) continue;
+      if (!headerSet.has(cleanedKey)) {
+        headerSet.add(cleanedKey);
+        if (headerSet.size > MAX_PROFILE_COLUMNS) {
+          throw createProfilerError(
+            `Dataset exceeds maximum supported column count (${MAX_PROFILE_COLUMNS}).`
+          );
+        }
+      }
+      safeRow[cleanedKey] = row[key];
+    }
+    normalizedRecords.push(safeRow);
+  }
+
   const headers = Array.from(headerSet);
   if (headers.length === 0) {
     throw createProfilerError('JSON dataset contains zero columns.');
   }
 
-  return { headers, records: objectItems };
+  if (normalizedRecords.length * headers.length > MAX_PROFILE_CELLS) {
+    throw createProfilerError(
+      `Dataset exceeds maximum supported cell volume for profiling (${MAX_PROFILE_CELLS} cells).`
+    );
+  }
+
+  return { headers, records: normalizedRecords };
 }
 
 function parseNdjsonRecords(text) {
@@ -134,6 +212,12 @@ function parseNdjsonRecords(text) {
 
   if (lines.length === 0) {
     throw createProfilerError('NDJSON dataset contains no records.');
+  }
+
+  if (lines.length > MAX_PROFILE_ROWS) {
+    throw createProfilerError(
+      `Dataset exceeds maximum supported row count for profiling (${MAX_PROFILE_ROWS}).`
+    );
   }
 
   const parsedLines = lines.map((line, idx) => {
@@ -168,7 +252,7 @@ function classifyAndStats(headers, records) {
     let numSum = 0;
 
     for (const row of records) {
-      const raw = row[name];
+      const raw = Object.prototype.hasOwnProperty.call(row, name) ? row[name] : undefined;
       if (isNullishValue(raw)) {
         nullCount++;
         continue;
@@ -221,10 +305,7 @@ function classifyAndStats(headers, records) {
 function formatCellPreview(val) {
   if (val === undefined || val === null) return '';
   const str = typeof val === 'object' ? JSON.stringify(val) : String(val);
-  const singleLine = str.replace(/[\r\n]+/g, ' ').trim();
-  return singleLine.length > MAX_CELL_PREVIEW_CHARS
-    ? `${singleLine.slice(0, MAX_CELL_PREVIEW_CHARS - 3)}...`
-    : singleLine;
+  return sanitizeSummaryText(str, MAX_CELL_PREVIEW_CHARS);
 }
 
 /**
@@ -241,7 +322,8 @@ export function profileDataset({
   }
 
   const normalizedExt = String(ext || '').toLowerCase();
-  const text = buffer.toString('utf8');
+  const rawText = buffer.toString('utf8');
+  const text = rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
 
   let parsed;
   if (normalizedExt === '.csv') {
@@ -267,6 +349,7 @@ export function profileDataset({
   const rowCount = records.length;
   const columnCount = headers.length;
   const format = normalizedExt.replace(/^\./, '');
+  const safeOriginalName = sanitizeSummaryText(originalName, MAX_COLUMN_NAME_CHARS) || 'dataset';
 
   const columnLines = columns.map((c) => {
     const parts = [`- ${c.name} (${c.type}, nulls=${c.nullCount})`];
@@ -277,15 +360,16 @@ export function profileDataset({
   });
 
   const sampleRows = records.slice(0, MAX_SAMPLE_ROWS).map((row) => {
-    const previewObj = {};
+    const previewObj = Object.create(null);
     for (const h of headers) {
-      previewObj[h] = formatCellPreview(row[h]);
+      const val = Object.prototype.hasOwnProperty.call(row, h) ? row[h] : undefined;
+      previewObj[h] = formatCellPreview(val);
     }
     return JSON.stringify(previewObj);
   });
 
   const sections = [
-    `File: ${originalName} (${format.toUpperCase()})`,
+    `File: ${safeOriginalName} (${format.toUpperCase()})`,
     `Shape: ${rowCount} rows x ${columnCount} columns`,
     `Columns:`,
     ...columnLines,
@@ -311,5 +395,8 @@ export function profileDataset({
 
 export default {
   MAX_DATASET_SUMMARY_CHARS,
+  MAX_PROFILE_COLUMNS,
+  MAX_PROFILE_ROWS,
+  MAX_PROFILE_CELLS,
   profileDataset
 };

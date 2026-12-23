@@ -300,8 +300,38 @@ export function createExecuteRateLimiter({
   });
 }
 
+/**
+ * User-scoped rate limiter for BYOK key validation and save operations (outbound HTTPS guard).
+ */
+export function createKeyOpsRateLimiter({
+  windowMs = 15 * 60 * 1000,
+  maxRequests = 120,
+  minIntervalMs = 0,
+  getTime = () => Date.now(),
+  maxMapSize = MAX_MAP_SIZE
+} = {}) {
+  return createRateLimiter({
+    windowMs,
+    maxRequests,
+    minIntervalMs,
+    getTime,
+    maxMapSize,
+    keyGenerator: (req) => req.user?._id?.toString(),
+    onMissingKey: (req, res) =>
+      res.status(401).json({
+        error: {
+          code: 'UNAUTHORIZED',
+          message: 'Authentication required. Missing user identity.'
+        }
+      }),
+    windowMessage: (retryAfterSeconds) =>
+      `API key operation rate limit exceeded. Please try again in ${retryAfterSeconds} second(s).`
+  });
+}
+
 // Export default singleton instances for production routes
 export const rotationRateLimiter = createRotationRateLimiter();
+export const keyOpsRateLimiter = createKeyOpsRateLimiter();
 export const authIpRateLimiter = createAuthIpRateLimiter();
 export const authEmailRateLimiter = createAuthEmailRateLimiter();
 export const chatRateLimiter = createChatRateLimiter();

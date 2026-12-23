@@ -1,17 +1,26 @@
 import jwt from 'jsonwebtoken';
 
 export const DEV_FALLBACK_JWT_SECRET = 'analyst_agent_jwt_default_dev_secret_key_2026';
+const DISALLOWED_PROD_JWT_SECRETS = new Set([
+  DEV_FALLBACK_JWT_SECRET,
+  'your_jwt_secret_min_32_characters_here'
+]);
 export const DEFAULT_JWT_TTL_SECONDS = 24 * 60 * 60; // 1 day
 export const MIN_JWT_SECRET_BYTES = 32;
+
+function isStrictDeploymentEnv() {
+  const env = String(process.env.NODE_ENV || '').trim().toLowerCase();
+  return env === 'production' || env === 'prod' || env === 'staging';
+}
 
 /**
  * Retrieves and validates the JWT signing secret for the current execution environment.
  *
  * Rules:
- * 1. In production (NODE_ENV === 'production'):
+ * 1. In production/staging (NODE_ENV in production|prod|staging):
  *    - Must be explicitly configured via process.env.JWT_SECRET.
  *    - Must not be empty or whitespace-only.
- *    - Must not equal the publicly known development fallback secret.
+ *    - Must not equal the publicly known development fallback or .env.example placeholder secret.
  *    - Must be at least 32 bytes in length (measured via Buffer.byteLength in UTF-8).
  *    - Throws a descriptive configuration error if any condition fails (fail-closed).
  * 2. In non-production (development, test):
@@ -20,7 +29,7 @@ export const MIN_JWT_SECRET_BYTES = 32;
  * 3. Never logs or discloses the secret value in error messages or logs.
  */
 export function getJwtSecret() {
-  const isProduction = process.env.NODE_ENV === 'production';
+  const isProduction = isStrictDeploymentEnv();
   const rawSecret = process.env.JWT_SECRET;
 
   if (rawSecret !== undefined && rawSecret !== null) {
@@ -33,8 +42,8 @@ export function getJwtSecret() {
       return DEV_FALLBACK_JWT_SECRET;
     }
 
-    if (isProduction && trimmed === DEV_FALLBACK_JWT_SECRET) {
-      throw new Error('CRITICAL: JWT_SECRET must not use the default development fallback secret in production environment.');
+    if (isProduction && DISALLOWED_PROD_JWT_SECRETS.has(trimmed)) {
+      throw new Error('CRITICAL: JWT_SECRET must not use the default development fallback or example placeholder secret in production environment.');
     }
 
     if (isProduction) {

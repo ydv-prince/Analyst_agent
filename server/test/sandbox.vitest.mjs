@@ -39,8 +39,11 @@ describe('sandboxRunner.buildDockerArgs', () => {
     expect(args).toContain('--cap-drop=ALL');
     expect(args).toContain('--security-opt=no-new-privileges');
     expect(args).toContain('--memory=256m');
+    expect(args).toContain('--memory-swap=256m');
     expect(args).toContain('--cpus=0.5');
     expect(args).toContain('--pids-limit=64');
+    expect(args).toContain('fsize=10485760:10485760');
+    expect(args).toContain('nofile=64:64');
     expect(args).toContain('1000:1000');
     expect(args.some((a) => a.startsWith('DATASET_PATH=/data/dataset.csv'))).toBe(true);
     expect(args.some((a) => a.endsWith(':/data/dataset.csv:ro'))).toBe(true);

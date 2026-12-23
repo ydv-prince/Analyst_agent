@@ -118,7 +118,10 @@ export class AdapterRegistry {
   }
 }
 
-// Default singleton registry instance
-export const defaultRegistry = new AdapterRegistry();
+// Default singleton registry instance pre-configured with certified active model defaults
+export const defaultRegistry = new AdapterRegistry({
+  mistral: { defaultModel: 'mistral-large-latest' },
+  openai: { defaultModel: 'gpt-4o' }
+});
 
 export default defaultRegistry;

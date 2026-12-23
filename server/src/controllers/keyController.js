@@ -270,14 +270,42 @@ export async function validateKey(req, res, next) {
 
     const validationResult = await validateProviderKey(normalizedProvider, decryptedKey);
 
-    keyRecord.validationStatus = validationResult.status;
-    keyRecord.lastValidatedAt = validationResult.testedAt;
-    await keyRecord.save();
+    const expectedVersion = typeof keyRecord.version === 'number' ? keyRecord.version : 0;
+    const versionFilter = expectedVersion === 0
+      ? { $or: [{ version: 0 }, { version: { $exists: false } }] }
+      : { version: expectedVersion };
+
+    const updatedRecord = await ApiKey.findOneAndUpdate(
+      {
+        _id: keyRecord._id,
+        userId: req.user._id,
+        ...versionFilter
+      },
+      {
+        $set: {
+          validationStatus: validationResult.status,
+          lastValidatedAt: validationResult.testedAt
+        }
+      },
+      { returnDocument: 'after' }
+    );
+
+    if (!updatedRecord) {
+      return res.status(409).json({
+        error: {
+          code: 'STALE_CREDENTIAL_UPDATE',
+          message: 'The credential was modified or deleted while validation was in progress. Please refresh and try again.'
+        }
+      });
+    }
 
     return res.status(200).json({
       success: true,
-      key: keyRecord.toJSON(),
-      validation: validationResult
+      key: updatedRecord.toJSON(),
+      validation: {
+        status: validationResult.status,
+        testedAt: validationResult.testedAt || new Date()
+      }
     });
   } catch (error) {
     next(error);
@@ -354,9 +382,27 @@ export async function rotateKeys(req, res, next) {
       });
     }
 
-    // Ensure target KEK is available before starting rotation
+    if (targetVersion < sourceVersion) {
+      return res.status(400).json({
+        error: {
+          code: 'KEK_DOWNGRADE_FORBIDDEN',
+          message: 'Target KEK version must be greater than source KEK version.'
+        }
+      });
+    }
+
+    // Ensure target KEK is available before starting rotation without leaking env variable names
     const { getKek } = await import('../utils/vault.js');
-    getKek(targetVersion);
+    try {
+      getKek(targetVersion);
+    } catch {
+      return res.status(400).json({
+        error: {
+          code: 'INVALID_KEY_VERSION',
+          message: `Target KEK version ${targetVersion} is not configured on this server.`
+        }
+      });
+    }
 
     const records = await ApiKey.find({
       userId: req.user._id,
@@ -381,7 +427,7 @@ export async function rotateKeys(req, res, next) {
             keyVersion: targetVersion
           }
         },
-        { new: true }
+        { returnDocument: 'after' }
       );
 
       if (updated) {

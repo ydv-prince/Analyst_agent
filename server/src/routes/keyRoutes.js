@@ -1,7 +1,7 @@
 import express from 'express';
 import { requireDatabase } from '../middleware/dbCheck.js';
 import { requireAuth } from '../middleware/authMiddleware.js';
-import { rotationRateLimiter } from '../middleware/rateLimiter.js';
+import { rotationRateLimiter, keyOpsRateLimiter } from '../middleware/rateLimiter.js';
 import {
   getKeys,
   setKey,
@@ -18,8 +18,8 @@ router.use(requireAuth);
 
 router.get('/', getKeys);
 router.post('/rotate', rotationRateLimiter, rotateKeys);
-router.post('/:provider', setKey);
-router.post('/:provider/validate', validateKey);
+router.post('/:provider', keyOpsRateLimiter, setKey);
+router.post('/:provider/validate', keyOpsRateLimiter, validateKey);
 router.delete('/:provider', deleteKey);
 
 export default router;
