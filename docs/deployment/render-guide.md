@@ -1,74 +1,42 @@
-# Deployment Guide — Render Free Tier
+# Production Deployment Guide — Analyst Agent v2.0.0
 
-This guide documents the target deployment architecture for hosting Analyst Agent on Render's free tier. 
-
-> **Verification Notice:** Local runtime execution and automated builds have been verified on Windows Node.js v24. Cloud deployment to Render is documented here as a deployment blueprint and requires configuring live service credentials.
+> **Verification Scope Notice:** Build compilation, automated security/unit/integration suites (204 tests), and Playwright multi-viewport browser E2E flows (18 checks) have been verified locally against Node.js and MongoDB. Cloud hosting, TLS termination, live provider billing/quotas, and host Docker daemon provisioning must be verified in your target deployment environment.
 
 ---
 
-## 1. Architecture Overview
+## 1. Deployment Topology
 
-The application deploys as two decoupled services:
-1. **Backend Web Service (Node.js/Express):** Runs the API server, manages MongoDB connection pools, and proxies Mistral AI API calls.
-2. **Frontend Static Site (Vite/React):** Serves the pre-compiled static SPA bundle (`client/dist`).
-
----
-
-## 2. Backend Web Service Configuration
-
-1. In Render Dashboard, click **New +** > **Web Service**.
-2. Connect your GitHub repository (`ydv-prince/Analyst_agent`).
-3. Set service properties:
-   - **Name:** `analyst-agent-server`
-   - **Root Directory:** `server`
-   - **Environment:** `Node`
-   - **Build Command:** `npm install`
-   - **Start Command:** `node src/server.js`
-   - **Instance Type:** `Free`
-4. Configure **Environment Variables**:
-   | Variable | Value / Description |
-   | :--- | :--- |
-   | `NODE_ENV` | `production` |
-   | `PORT` | `10000` (Render default) |
-   | `CLIENT_URL` | `https://analyst-agent-client.onrender.com` (Your frontend URL) |
-   | `MONGODB_URI` | `mongodb+srv://<user>:<password>@cluster.mongodb.net/analyst_agent` |
-   | `MISTRAL_API_KEY` | Your Mistral AI API key |
-5. **Health Check Path:** Set to `/api/health`.
+1. **Frontend (`client/dist`):** Static SPA assets built via `npm run build` and served behind HTTPS (e.g., Render Static Site, Cloudflare Pages, Nginx, or CDN) with `/api/*` proxied same-origin to the Express backend so `HttpOnly` `SameSite=Lax` cookies operate seamlessly.
+2. **Backend (`server/`):** Node.js 20/22+ Express service (`NODE_ENV=production`).
+   - *Chat + Dataset Profiling only:* Can run on standard managed Node PaaS instances (Render, Railway, Fly.io).
+   - *Full Python Sandbox Execution:* Deploy on a Linux VM or container host with access to a dedicated Docker Engine where `docker build -t analyst-sandbox:latest docker/sandbox` has been built.
+3. **Database:** MongoDB 7+ / MongoDB Atlas replica set with TLS enabled and automated snapshots configured.
 
 ---
 
-## 3. Frontend Static Site Configuration
+## 2. Required Production Environment Variables (`server`)
 
-1. In Render Dashboard, click **New +** > **Static Site**.
-2. Connect the same repository.
-3. Set properties:
-   - **Name:** `analyst-agent-client`
-   - **Root Directory:** `client`
-   - **Build Command:** `npm install && npm run build`
-   - **Publish Directory:** `dist`
-4. Configure **Rewrites and Redirects**:
-   - Add a rewrite rule for API proxying:
-     - **Source:** `/api/*`
-     - **Destination:** `https://analyst-agent-server.onrender.com/api/*`
-     - **Action:** `Rewrite`
-   - Add a SPA fallback rule:
-     - **Source:** `/*`
-     - **Destination:** `/index.html`
-     - **Action:** `Rewrite`
+Startup enforces a **fail-closed** cryptographic check when `NODE_ENV` is `production` or `staging`:
+
+| Variable | Required | Description |
+| :--- | :--- | :--- |
+| `NODE_ENV` | **Yes** | Set to `production` (enables `Secure` cookies, HSTS, strict CORS, 5xx masking, and secret assertions). |
+| `PORT` | No | Listening port (defaults to `5000`). |
+| `CLIENT_URL` | **Yes** | Comma-separated allowed browser origins (e.g. `https://analytics.example.com`). `localhost` is disabled in production. |
+| `TRUST_PROXY` | **Yes** (behind proxy) | Reverse-proxy hop count (e.g. `1`) so IP rate limiting reads real client IPs rather than the load balancer IP. |
+| `MONGODB_URI` | **Yes** | Production MongoDB Atlas `mongodb+srv://...` URI with least-privilege DB credentials. |
+| `JWT_SECRET` | **Yes** | High-entropy random secret (`>= 32` UTF-8 bytes). Example placeholders and dev fallbacks are rejected at boot. |
+| `JWT_TTL_SECONDS` | No | Session cookie & JWT lifetime in seconds (default `86400`). |
+| `ENCRYPTION_MASTER_KEY` | **Yes** | 64-character hex (256-bit) Master KEK (`openssl rand -hex 32`). Dev fallback hex is rejected at boot. |
+| `GOOGLE_CLIENT_ID` | Optional | Required only if Google OAuth (`/api/auth/google`) is enabled. |
+| `SANDBOX_DOCKER_IMAGE` | Optional | Docker image tag for Python execution (default `analyst-sandbox:latest`). |
 
 ---
 
-## 4. MongoDB Atlas Network Configuration
+## 3. Post-Deployment Smoke Checklist
 
-1. In MongoDB Atlas, navigate to **Security** > **Network Access**.
-2. Add an IP Access Entry:
-   - For Render's dynamically allocated outgoing IPs on the free tier, allow `0.0.0.0/0` (Allow access from anywhere).
-   - Ensure the database user has Read and Write permissions on the `analyst_agent` database.
-
----
-
-## 5. Free-Tier Considerations & Cold Starts
-
-- **Spin Down on Idle:** Free Web Services on Render spin down after 15 minutes of inactivity. The first incoming request after idle may experience a 30–50 second cold-start delay while the container boots and establishes the MongoDB Atlas connection.
-- **Circuit Breaker Behavior:** During bootup, if the database connection takes a few seconds, the backend `requireDatabase` middleware returns HTTP 503 until connection state is active (`readyState === 1`).
-
+1. Confirm `GET https://<host>/api/health` returns `200 OK` with `"version": "2.0.0"` and `"database": { "status": "connected", "connected": true }`.
+2. Confirm `Set-Cookie` on `POST /api/auth/login` includes `HttpOnly; Secure; SameSite=Lax`.
+3. Add a provider API key in **Vault & Settings** and verify live validation transitions status to `Verified`.
+4. Upload a sample CSV in an analysis session and verify **Schema** and **Preview** populate in the Workspace Inspector.
+5. *(If Docker Engine is provisioned)* Run a script in the **Sandbox** tab and confirm `Exit 0` and PNG chart rendering.

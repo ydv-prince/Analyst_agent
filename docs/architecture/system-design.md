@@ -1,149 +1,51 @@
-# System Architecture & Design — Analyst Agent v1.0.0
+# System Architecture & Design — Analyst Agent v2.0.0
 
-## 1. Overview
+## 1. Architectural Principles
 
-Analyst Agent v1.0.0 is an interactive AI-assisted data analysis application built on the MERN stack (MongoDB, Express, React, Node.js). The architecture decouples the frontend client from backend API operations and isolates third-party AI provider communication entirely within the Express service layer.
-
-```mermaid
-graph TD
-    User([User / Browser])
-    
-    subgraph Frontend ["Client Layer (React 18 + Vite)"]
-        UI[AppRouter / Views<br>HomePage / ChatPage / SettingsPage]
-        Context[AgentContext<br>State Store & History Navigation]
-        APIClient[API Service Client<br>Fetch /api Proxy]
-        UI --> Context
-        Context --> APIClient
-    end
-
-    subgraph Backend ["Server Layer (Node.js + Express 4)"]
-        Server[Express App / Router]
-        Middleware[Middleware<br>CORS / dbCheck / errorHandler]
-        SessionCtrl[Session Controller]
-        ChatCtrl[Chat Controller]
-        MistralSvc[Mistral Service]
-        
-        Server --> Middleware
-        Middleware --> SessionCtrl
-        Middleware --> ChatCtrl
-        ChatCtrl --> MistralSvc
-    end
-
-    subgraph Persistence ["Database Layer (MongoDB Atlas)"]
-        Mongo[(MongoDB Atlas<br>Sessions & Messages Collections)]
-        SessionCtrl --> Mongo
-        ChatCtrl --> Mongo
-    end
-
-    subgraph External ["AI Provider Layer (Mistral AI)"]
-        MistralAPI[Mistral AI REST API<br>https://api.mistral.ai/v1/chat/completions]
-        MistralSvc --> MistralAPI
-    end
-
-    User <--> UI
-    APIClient <--> Server
-```
+1. **Multi-Tenant Isolation by Construction:** Every `Session`, `Message`, `ApiKey`, dataset file (`uploads/<userId>/<sessionId>/`), and generated PNG artifact is strictly scoped to the authenticated `req.user._id`. Cross-tenant lookups return `404` to prevent resource enumeration.
+2. **Zero Client-Side Secret Exposure:** Browser state never holds raw provider API keys or configuration overrides in `localStorage`/`sessionStorage`. Authentication uses `HttpOnly` (`SameSite=Lax`, `Secure` in production) cookies, and `ApiKeyModal` synchronously clears plaintext key inputs across all five terminal outcomes (success, rejection, network error, in-flight abort, close).
+3. **Cryptographic Envelope Vault with AAD:** Each user API key is encrypted with a unique random 256-bit AES-GCM Data Encryption Key (DEK) and 96-bit IV. The DEK is wrapped by a versioned 256-bit Master Key Encryption Key (`ENCRYPTION_MASTER_KEY_V<N>`), and both layers bind `userId:provider:v1` as Authenticated Additional Data (AAD) to prevent cross-tenant or cross-provider ciphertext substitution.
+4. **Universal Provider Adapter Boundary:** `BaseAdapter` and `AdapterRegistry` normalize message roles, system instructions, timeouts, `providerOptions` prototype validation, and upstream error classification across Mistral AI, OpenAI, Google Gemini (header-only `x-goog-api-key`), and Anthropic.
+5. **Defense-in-Depth Code Execution:** Python code runs inside ephemeral Docker containers (`analyst-sandbox:latest`) with `--network=none`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--memory=256m`, `--memory-swap=256m`, `--cpus=0.5`, `--pids-limit=64`, `fsize`/`nofile` ulimits, non-root UID `1000:1000`, `fs.lstat` symlink rejection, and 8-byte PNG magic verification.
 
 ---
 
-## 2. Frontend / Backend Separation
-
-### Client Architecture
-- **Single Page Application:** React 18 powered by Vite.
-- **Styling:** Tailwind CSS with a unified dark theme palette (`#0F172A` scaffold, `#1E293B` cards, `#6366F1` indigo primary, `#EC4899` pink secondary).
-- **Navigation:** Stack-based routing managed in `AgentContext.jsx` synchronized with the browser's History API (`window.history.pushState` and `window.onpopstate`). This eliminates third-party routing dependencies while supporting natural browser back/forward navigation.
-- **Markdown Processing:** Zero-dependency regex tokenizer (`MarkdownRenderer.jsx`) that parses headers, bold, italics, lists, blockquotes, inline code, and syntax blocks.
-
-### Backend Architecture
-- **RESTful API:** Express 4 server configured with JSON body parsing (1MB limit) and strict CORS origins.
-- **Decoupled AI Communication:** The client never communicates with Mistral AI directly. All API keys, prompt templating, and provider interactions are encapsulated within the server.
-- **Database Circuit Breaker:** `requireDatabase` middleware intercepts state-changing requests, returning HTTP 503 (`DATABASE_UNAVAILABLE`) if the MongoDB connection drops.
-
----
-
-## 3. Request & Inference Lifecycle
-
-The backend coordinates message persistence and external LLM inference in a fault-tolerant multi-step sequence.
+## 2. Chat & Sandboxed Tool-Loop Sequence
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor User
-    participant Client as React Client (ChatPage)
-    participant Server as Express Server (chatController)
-    participant DB as MongoDB Atlas (Messages)
-    participant AI as Mistral AI API
+    participant UI as React Workbench (ChatPage)
+    participant API as Express (chatController)
+    participant Vault as BYOK Vault + MongoDB
+    participant LLM as AdapterRegistry (Mistral/OpenAI/Gemini/Anthropic)
+    participant SB as Docker Python Sandbox
 
-    User->>Client: Types analysis prompt & presses Send
-    Client->>Client: Optimistically renders user message
-    Client->>Server: POST /api/chat/completions { sessionId, content }
-    Server->>Server: Validate sessionId (ObjectId) & content (non-empty)
-    Server->>DB: Verify Session exists
-    Server->>DB: Persist User Message (role: 'user')
-    Server->>DB: Fetch chronological conversation history
-    DB-->>Server: Return ordered message array
-    Server->>Server: Sanitize history & prepend trusted SYSTEM_PROMPT
-    Server->>AI: POST /v1/chat/completions { model, messages, max_tokens: 4096 }
-    
-    alt Inference Successful
-        AI-->>Server: HTTP 200 { choices: [{ message: { content } }] }
-        Server->>DB: Persist Assistant Message (role: 'assistant', isError: false)
-        Server-->>Client: HTTP 200 { id, sessionId, content, role: 'assistant', isError: false }
-        Client->>Client: Replace pending indicator with assistant bubble
-    else Upstream Provider Error (e.g. 401, 429, 502)
-        AI-->>Server: HTTP Error (status & error message)
-        Server->>DB: Persist Error Bubble (role: 'assistant', isError: true)
-        Server-->>Client: HTTP 502/429 { error: { code, message }, message: errorDoc }
-        Client->>Client: Render error message bubble in stream
+    User->>UI: Submits analysis prompt
+    UI->>API: POST /api/chat/completions { sessionId, content }
+    API->>Vault: Verify session ownership + active verified ApiKey
+    Vault-->>API: Decrypt provider key in memory (verify AES-GCM AAD)
+    API->>Vault: Persist user Message & load bounded history window
+    loop Up to 3 Tool-Loop Iterations
+        API->>LLM: generateCompletion(systemPrompt + datasetSummary, history)
+        LLM-->>API: Assistant response text
+        alt Response contains ```python-exec``` block
+            API->>SB: executePython(code, datasetPath)
+            SB-->>API: stdout, stderr, exitCode, validated PNG artifacts
+            API->>API: Append execution feedback to working transcript
+        else Final analytical synthesis
+            API->>Vault: Persist assistant Message + chart attachment URLs
+        end
     end
+    API-->>UI: HTTP 200 { id, content, attachments, role: "assistant" }
 ```
 
 ---
 
-## 4. Data Modeling & Persistence
+## 3. Data Models (`server/src/models/`)
 
-The persistence layer uses Mongoose schemas mapped to two primary collections in MongoDB:
-
-### Session Schema (`server/src/models/Session.js`)
-Represents an isolated conversational data analysis session.
-
-```javascript
-{
-  agentName: { type: String, default: 'Data analyst', trim: true },
-  model: { type: String, default: 'mistral-large-latest', trim: true },
-  createdAt: { type: Date, default: Date.now },
-  environmentId: { type: String, default: null },
-  datasetPath: { type: String, default: null },
-  datasetSummary: { type: String, default: null }
-}
-```
-
-- **Serialization:** Custom `toJSON` transform projects `_id` into a string `id` property for frontend consistency.
-
-### Message Schema (`server/src/models/Message.js`)
-Represents individual conversational turns within a session.
-
-```javascript
-{
-  sessionId: { type: mongoose.Schema.Types.ObjectId, ref: 'Session', required: true, index: true },
-  content: { type: String, required: true },
-  role: { type: String, enum: ['user', 'assistant', 'system'], required: true },
-  timestamp: { type: Date, default: Date.now },
-  attachments: { type: [String], default: [] },
-  isError: { type: Boolean, default: false }
-}
-```
-
-- **Indexes:**
-  - Single index: `{ sessionId: 1 }`
-  - Compound index: `{ sessionId: 1, timestamp: 1 }` for ordered retrieval during history loading.
-
----
-
-## 5. Security & Error Handling
-
-1. **Zero Credential Exposure:** `MISTRAL_API_KEY` is loaded solely through backend environment variables (`server/.env`). The client bundle contains zero references to API keys.
-2. **Error Message Redaction:** The centralized Express error handler (`errorHandler.js`) strips any Bearer token patterns before transmitting error payloads to clients.
-3. **Prompt Injection Mitigation:** `mistralService.js` filters incoming conversation history so that only messages with roles `'user'` and `'assistant'` are forwarded upstream. Client-supplied system prompts are discarded, and the trusted backend `SYSTEM_PROMPT` is enforced at the head of every request.
-4. **Resilient Timeouts:** Upstream inference requests use `AbortSignal.timeout(60000)` to prevent hanging sockets during network degradation.
-
+- **`User`:** `email` (unique, lowercase), `passwordHash` (bcrypt, 12 rounds), `displayName`, `authProvider` (`local | google | both`), `googleId` (sparse), `tokenVersion` (monotonic revocation counter). `toJSON()` strips `passwordHash`, `tokenVersion`, `__v`.
+- **`ApiKey`:** Compound unique index `{ userId: 1, provider: 1 }`; `encryptedKey`, `wrappedDek`, `nonce`, `authTag`, `keyVersion`, `aadVersion` (`v1`), `keyMask`, `validationStatus` (`verified | unverified | invalid | expired | rate_limited`), `version` (optimistic concurrency integer). `toJSON()` strips all cryptographic and version fields.
+- **`Session`:** Compound index `{ userId: 1, createdAt: -1 }`; `agentName`, `provider`, `model`, `datasetPath` (stripped by `toJSON()`), `datasetSummary`, `datasetMeta` (`originalName`, `format`, `sizeBytes`, `rowCount`, `columnCount`, `uploadedAt`).
+- **`Message`:** Compound index `{ sessionId: 1, timestamp: 1 }`; `role` (`user | assistant | system`), `content`, `attachments` (validated artifact URLs), `isError`.

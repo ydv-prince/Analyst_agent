@@ -1,6 +1,6 @@
 {
   "name": "analyst-agent-server",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Backend API for AI-Assisted Data Analysis Agent",
   "main": "src/server.js",
   "type": "module",
@@ -9,10 +9,13 @@
     "dev": "node --watch src/server.js"
   },
   "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "cookie-parser": "^1.4.7",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
-    "mongoose": "^8.5.1"
+    "google-auth-library": "^11.3.4",
+    "jsonwebtoken": "^9.0.3",
+    "mongoose": "^9.13.6"
   }
 }
-

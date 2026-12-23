@@ -1,15 +1,15 @@
+import { SYSTEM_PROMPT } from '../prompts/analystPrompt.js';
+
 const MISTRAL_API_URL = 'https://api.mistral.ai/v1/chat/completions';
 const DEFAULT_MODEL = 'mistral-large-latest';
 const MAX_TOKENS = 4096;
 
-export const SYSTEM_PROMPT = `You are a data analyst AI assistant. Your role is to:
-1. Load and explore datasets from files or URLs
-2. Perform statistical analysis and data cleaning
-3. Create visualizations using matplotlib/plotly
-4. Answer questions about data with clear explanations
-5. Provide actionable insights with proper caveats`;
+export { SYSTEM_PROMPT };
 
 /**
+ * @deprecated Legacy server-key Mistral helper kept only for Phase 2 compatibility tests.
+ * Active multi-provider BYOK inference routes through AdapterRegistry and chatService.
+ *
  * Sends conversation history to Mistral AI chat completions API.
  * Uses MISTRAL_API_KEY from environment variables only.
  * 

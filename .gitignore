@@ -4,14 +4,16 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 
-# Production builds
+# Production builds and runtime uploads
 dist/
 build/
+server/uploads/
 
 # Environment configurations and secrets
 .env
 .env.*
 !.env.example
+!server/.env.example
 
 # OS and Editor artifacts
 .DS_Store

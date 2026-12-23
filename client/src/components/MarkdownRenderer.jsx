@@ -1,102 +1,250 @@
-import React from 'react';
+import React, { useState } from 'react';
+import { serializeTableToCsv, triggerTextDownload } from '../utils/datasetParser.js';
+import { CopyIcon, CheckIcon, DownloadIcon, PlayIcon } from './Icons.jsx';
+
+const NUMERIC_CELL_RE = /^[+-]?[$€£¥]?\d{1,3}(?:,\d{3})*(?:\.\d+)?%?$|^[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?%?$/i;
+
+function isNumericCell(text) {
+  if (typeof text !== 'string') return false;
+  const cleaned = text.replace(/\*\*/g, '').trim();
+  return cleaned.length > 0 && NUMERIC_CELL_RE.test(cleaned);
+}
+
+function CodeBlock({ language, codeText, onRunPython }) {
+  const [copied, setCopied] = useState(false);
+  const normalizedLang = (language || '').toLowerCase();
+  const isPython =
+    normalizedLang === 'python' ||
+    normalizedLang === 'python-exec' ||
+    normalizedLang === 'py';
+
+  const handleCopy = async () => {
+    try {
+      if (navigator?.clipboard?.writeText) {
+        await navigator.clipboard.writeText(codeText);
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1600);
+      }
+    } catch {
+      // Clipboard API unavailable in non-secure context
+    }
+  };
+
+  return (
+    <div className="my-3 overflow-hidden rounded-lg border border-white/[0.09] bg-canvas font-mono text-xs">
+      <div className="flex items-center justify-between border-b border-white/[0.07] bg-panel px-3 py-1.5">
+        <div className="flex items-center gap-2">
+          <span className="text-[11px] font-medium text-ink-secondary">
+            {language || 'code'}
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          {isPython && typeof onRunPython === 'function' && (
+            <button
+              type="button"
+              onClick={() => onRunPython(codeText)}
+              className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-sans text-[11px] font-medium text-emerald-400 transition-colors hover:bg-emerald-500/10"
+              title="Open and run in Python Sandbox"
+            >
+              <PlayIcon className="h-3 w-3" />
+              <span>Sandbox</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleCopy}
+            className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-sans text-[11px] font-medium text-ink-secondary transition-colors hover:bg-white/[0.06] hover:text-ink-primary"
+            aria-label="Copy code to clipboard"
+          >
+            {copied ? (
+              <>
+                <CheckIcon className="h-3 w-3 text-emerald-400" />
+                <span className="text-emerald-400">Copied</span>
+              </>
+            ) : (
+              <>
+                <CopyIcon className="h-3 w-3" />
+                <span>Copy</span>
+              </>
+            )}
+          </button>
+        </div>
+      </div>
+      <pre className="overflow-x-auto p-3.5 text-xs leading-relaxed text-slate-200 whitespace-pre font-mono">
+        <code>{codeText}</code>
+      </pre>
+    </div>
+  );
+}
+
+function AnalyticalTable({ headerRow, bodyRows, tableIndex }) {
+  const numericCols = headerRow.map((_, colIdx) => {
+    if (bodyRows.length === 0) return false;
+    let numericHits = 0;
+    let nonEmpty = 0;
+    for (const row of bodyRows) {
+      const val = (row[colIdx] || '').trim();
+      if (!val || val === '—' || val === '-' || val.toLowerCase() === 'null') continue;
+      nonEmpty++;
+      if (isNumericCell(val)) numericHits++;
+    }
+    return nonEmpty > 0 && numericHits / nonEmpty >= 0.7;
+  });
+
+  const handleExportCsv = () => {
+    const cleanCell = (c) => String(c || '').replace(/`/g, '').replace(/\*\*/g, '');
+    const csv = serializeTableToCsv(
+      headerRow.map(cleanCell),
+      bodyRows.map((r) => r.map(cleanCell))
+    );
+    triggerTextDownload(`analysis-table-${tableIndex + 1}.csv`, csv);
+  };
+
+  return (
+    <div className="my-3 overflow-hidden rounded-lg border border-white/[0.09] bg-canvas">
+      <div className="flex items-center justify-between border-b border-white/[0.07] bg-panel px-3 py-1.5">
+        <span className="tabular-nums font-mono text-[11px] text-ink-muted">
+          {bodyRows.length} {bodyRows.length === 1 ? 'row' : 'rows'} × {headerRow.length} cols
+        </span>
+        <button
+          type="button"
+          onClick={handleExportCsv}
+          className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:bg-white/[0.06] hover:text-ink-primary"
+          title="Export table as CSV"
+        >
+          <DownloadIcon className="h-3 w-3" />
+          <span>Export CSV</span>
+        </button>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="min-w-full border-collapse text-xs">
+          <thead>
+            <tr className="border-b border-white/[0.08] bg-panel/70">
+              {headerRow.map((cell, cIdx) => (
+                <th
+                  key={cIdx}
+                  className={`px-3 py-2 font-semibold text-ink-primary border-r border-white/[0.05] last:border-r-0 ${
+                    numericCols[cIdx] ? 'text-right' : 'text-left'
+                  }`}
+                >
+                  {parseInline(cell)}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {bodyRows.map((row, rIdx) => (
+              <tr
+                key={rIdx}
+                className="border-b border-white/[0.05] last:border-b-0 transition-colors hover:bg-white/[0.025]"
+              >
+                {headerRow.map((_, cIdx) => {
+                  const cell = row[cIdx] ?? '';
+                  const isNum = numericCols[cIdx];
+                  return (
+                    <td
+                      key={cIdx}
+                      className={`px-3 py-2 text-ink-primary/90 border-r border-white/[0.04] last:border-r-0 ${
+                        isNum ? 'tabular-nums font-mono text-right' : 'text-left'
+                      }`}
+                    >
+                      {parseInline(cell)}
+                    </td>
+                  );
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
 
 /**
- * Zero-dependency Markdown renderer for chat responses and dataset previews.
- * Handles headings, tables, codeblocks, inline code, bold, lists, and paragraphs.
+ * Zero-dependency Markdown renderer for analytical responses, tables, and code blocks.
+ * Never injects raw HTML (safe from XSS).
  */
-export function MarkdownRenderer({ content, isUser = false }) {
+export function MarkdownRenderer({ content, isUser = false, onRunPython = null }) {
   if (!content) return null;
 
-  // Split content into blocks: codeblocks, tables, and standard prose
-  const lines = content.split('\n');
+  const lines = String(content).split('\n');
   const elements = [];
   let index = 0;
+  let tableCounter = 0;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    const trimmed = line.trim();
 
     // 1. Fenced Code Block: ```lang ... ```
-    if (line.trim().startsWith('```')) {
-      const language = line.trim().slice(3).trim();
+    if (trimmed.startsWith('```')) {
+      const language = trimmed.slice(3).trim();
       const codeLines = [];
       i++;
       while (i < lines.length && !lines[i].trim().startsWith('```')) {
         codeLines.push(lines[i]);
         i++;
       }
-      const codeText = codeLines.join('\n');
       elements.push(
-        <div
+        <CodeBlock
           key={`code-${index++}`}
-          className="my-3 rounded-xl border border-white/10 bg-black/40 overflow-hidden font-mono text-xs"
-        >
-          {language && (
-            <div className="px-3 py-1.5 bg-white/5 border-b border-white/10 text-white/50 text-[11px] font-semibold flex justify-between items-center">
-              <span>{language}</span>
-              <span className="text-[10px] uppercase tracking-wider text-white/30">Code</span>
-            </div>
-          )}
-          <pre className="p-3 text-indigo-200 overflow-x-auto leading-relaxed whitespace-pre font-mono">
-            <code>{codeText}</code>
-          </pre>
-        </div>
+          language={language}
+          codeText={codeLines.join('\n')}
+          onRunPython={onRunPython}
+        />
       );
       continue;
     }
 
     // 2. Markdown Table: lines starting and ending with |
-    if (line.trim().startsWith('|') && line.trim().endsWith('|')) {
+    if (trimmed.startsWith('|') && trimmed.endsWith('|')) {
       const tableLines = [line];
-      while (i + 1 < lines.length && lines[i + 1].trim().startsWith('|') && lines[i + 1].trim().endsWith('|')) {
+      while (
+        i + 1 < lines.length &&
+        lines[i + 1].trim().startsWith('|') &&
+        lines[i + 1].trim().endsWith('|')
+      ) {
         i++;
         tableLines.push(lines[i]);
       }
 
       const rows = tableLines.map((l) =>
         l
+          .trim()
           .split('|')
           .slice(1, -1)
           .map((c) => c.trim())
       );
 
-      // Distinguish header, delimiter, and body rows
-      const headerRow = rows[0];
+      const headerRow = rows[0] || [];
       const hasDelimiter = rows.length > 1 && rows[1].every((c) => /^:?-+:?$/.test(c));
       const bodyRows = hasDelimiter ? rows.slice(2) : rows.slice(1);
 
       elements.push(
-        <div key={`table-${index++}`} className="my-3 overflow-x-auto">
-          <table className="min-w-full text-xs border border-white/10 rounded-lg overflow-hidden border-collapse">
-            <thead>
-              <tr className="bg-white/5 border-b border-white/10">
-                {headerRow.map((cell, cIdx) => (
-                  <th key={cIdx} className="p-2.5 text-left font-bold text-white border-r border-white/10 last:border-r-0">
-                    {parseInline(cell)}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {bodyRows.map((row, rIdx) => (
-                <tr key={rIdx} className="border-b border-white/5 hover:bg-white/[0.02]">
-                  {row.map((cell, cIdx) => (
-                    <td key={cIdx} className="p-2.5 text-white/90 border-r border-white/5 last:border-r-0">
-                      {parseInline(cell)}
-                    </td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <AnalyticalTable
+          key={`table-${index++}`}
+          headerRow={headerRow}
+          bodyRows={bodyRows}
+          tableIndex={tableCounter++}
+        />
       );
       continue;
     }
 
-    // 3. Headings: #, ##, ###
+    // 3. Horizontal Rule
+    if (/^(-{3,}|\*{3,})$/.test(trimmed)) {
+      elements.push(<hr key={`hr-${index++}`} className="my-3 border-white/[0.08]" />);
+      continue;
+    }
+
+    // 4. Headings: #, ##, ###, ####
     if (line.startsWith('# ')) {
       elements.push(
-        <h1 key={`h1-${index++}`} className="text-2xl font-bold font-display text-white mt-4 mb-2">
+        <h1
+          key={`h1-${index++}`}
+          className="mt-4 mb-1.5 text-lg font-semibold tracking-tight text-ink-primary first:mt-0"
+        >
           {parseInline(line.slice(2))}
         </h1>
       );
@@ -104,7 +252,10 @@ export function MarkdownRenderer({ content, isUser = false }) {
     }
     if (line.startsWith('## ')) {
       elements.push(
-        <h2 key={`h2-${index++}`} className="text-xl font-bold font-display text-white mt-3 mb-1.5">
+        <h2
+          key={`h2-${index++}`}
+          className="mt-3.5 mb-1.5 text-base font-semibold tracking-tight text-ink-primary first:mt-0"
+        >
           {parseInline(line.slice(3))}
         </h2>
       );
@@ -112,36 +263,83 @@ export function MarkdownRenderer({ content, isUser = false }) {
     }
     if (line.startsWith('### ')) {
       elements.push(
-        <h3 key={`h3-${index++}`} className="text-lg font-bold font-display text-white mt-2.5 mb-1">
+        <h3
+          key={`h3-${index++}`}
+          className="mt-3 mb-1 text-sm font-semibold text-ink-primary first:mt-0"
+        >
           {parseInline(line.slice(4))}
         </h3>
       );
       continue;
     }
-
-    // 4. Bullet lists
-    if (line.trim().startsWith('- ') || line.trim().startsWith('* ')) {
+    if (line.startsWith('#### ')) {
       elements.push(
-        <div key={`li-${index++}`} className="flex items-start space-x-2 my-1 text-sm text-white/90">
-          <span className="text-brand-primary mt-1">•</span>
-          <span>{parseInline(line.trim().slice(2))}</span>
+        <h4
+          key={`h4-${index++}`}
+          className="mt-2.5 mb-1 text-xs font-semibold uppercase tracking-wider text-ink-secondary"
+        >
+          {parseInline(line.slice(5))}
+        </h4>
+      );
+      continue;
+    }
+
+    // 5. Blockquotes
+    if (trimmed.startsWith('> ')) {
+      elements.push(
+        <blockquote
+          key={`bq-${index++}`}
+          className="my-2 border-l-2 border-accent/60 bg-white/[0.02] py-1.5 pl-3 pr-2 text-xs leading-relaxed text-ink-secondary"
+        >
+          {parseInline(trimmed.slice(2))}
+        </blockquote>
+      );
+      continue;
+    }
+
+    // 6. Ordered list items
+    const orderedMatch = trimmed.match(/^(\d+)\.\s+(.+)$/);
+    if (orderedMatch) {
+      elements.push(
+        <div
+          key={`oli-${index++}`}
+          className="my-1 flex items-start gap-2 text-[13.5px] leading-relaxed text-ink-primary/90"
+        >
+          <span className="tabular-nums font-mono text-xs font-medium text-ink-muted mt-0.5 min-w-[1.25rem]">
+            {orderedMatch[1]}.
+          </span>
+          <span className="flex-1">{parseInline(orderedMatch[2])}</span>
         </div>
       );
       continue;
     }
 
-    // 5. Empty lines
-    if (!line.trim()) {
-      elements.push(<div key={`sp-${index++}`} className="h-2" />);
+    // 7. Unordered bullet lists
+    if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
+      elements.push(
+        <div
+          key={`li-${index++}`}
+          className="my-1 flex items-start gap-2.5 text-[13.5px] leading-relaxed text-ink-primary/90"
+        >
+          <span className="mt-2 h-1 w-1 flex-shrink-0 rounded-full bg-accent" />
+          <span className="flex-1">{parseInline(trimmed.slice(2))}</span>
+        </div>
+      );
       continue;
     }
 
-    // 6. Regular prose paragraph
+    // 8. Empty lines
+    if (!trimmed) {
+      elements.push(<div key={`sp-${index++}`} className="h-1.5" />);
+      continue;
+    }
+
+    // 9. Regular prose paragraph
     elements.push(
       <p
         key={`p-${index++}`}
-        className={`text-sm leading-relaxed my-1 ${
-          isUser ? 'text-white' : 'text-white/90'
+        className={`my-1 text-[13.5px] leading-relaxed ${
+          isUser ? 'text-ink-primary' : 'text-ink-primary/90'
         }`}
       >
         {parseInline(line)}
@@ -149,7 +347,7 @@ export function MarkdownRenderer({ content, isUser = false }) {
     );
   }
 
-  return <div className="space-y-1">{elements}</div>;
+  return <div className="space-y-0.5">{elements}</div>;
 }
 
 /**
@@ -158,7 +356,6 @@ export function MarkdownRenderer({ content, isUser = false }) {
 function parseInline(text) {
   if (!text) return '';
 
-  // Split by inline code: `code`
   const codeParts = text.split(/(`[^`]+`)/g);
 
   return codeParts.map((part, pIdx) => {
@@ -166,34 +363,32 @@ function parseInline(text) {
       return (
         <code
           key={`code-${pIdx}`}
-          className="px-1.5 py-0.5 mx-0.5 rounded bg-black/40 text-indigo-300 font-mono text-xs border border-white/5"
+          className="mx-0.5 rounded border border-white/[0.08] bg-canvas px-1.5 py-0.5 font-mono text-[12px] text-sky-300"
         >
           {part.slice(1, -1)}
         </code>
       );
     }
 
-    // Split by bold: **bold**
     const boldParts = part.split(/(\*\*[^*]+\*\*)/g);
     return (
       <React.Fragment key={`span-${pIdx}`}>
         {boldParts.map((bPart, bIdx) => {
           if (bPart.startsWith('**') && bPart.endsWith('**') && bPart.length > 4) {
             return (
-              <strong key={`b-${bIdx}`} className="font-bold text-white">
+              <strong key={`b-${bIdx}`} className="font-semibold text-ink-primary">
                 {bPart.slice(2, -2)}
               </strong>
             );
           }
 
-          // Split by italics: *italic*
           const italicParts = bPart.split(/(\*[^*]+\*)/g);
           return (
             <React.Fragment key={`it-${bIdx}`}>
               {italicParts.map((iPart, iIdx) => {
                 if (iPart.startsWith('*') && iPart.endsWith('*') && iPart.length > 2) {
                   return (
-                    <em key={`i-${iIdx}`} className="italic text-white/95">
+                    <em key={`i-${iIdx}`} className="italic text-ink-primary/95">
                       {iPart.slice(1, -1)}
                     </em>
                   );
@@ -209,4 +404,3 @@ function parseInline(text) {
 }
 
 export default MarkdownRenderer;
-

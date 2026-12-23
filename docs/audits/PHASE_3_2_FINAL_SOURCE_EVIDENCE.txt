@@ -1,0 +1,4039 @@
+===============================================================================
+ANALYST AGENT v2 — PHASE 3.2 FINAL SOURCE EVIDENCE EXPORT
+===============================================================================
+Export Timestamp : 2026-11-14T16:42:48.768Z
+Workspace        : C:\Users\psych\Desktop\Analyst_Agent
+Branch           : v2
+HEAD Commit      : a72cb95c2cbaf99cb51e7718a680d8b24b115c9b
+Remote URL       : https://github.com/ydv-prince/Analyst_agent.git
+===============================================================================
+
+TABLE OF CONTENTS / MANIFEST OF EXPORTED FILES
+-------------------------------------------------------------------------------
+  [1] server/src/services/adapters/BaseAdapter.js (Phase 3.2 Untracked New File)
+  [2] server/src/services/adapters/InferenceError.js (Phase 3.2 Untracked New File)
+  [3] server/src/services/adapters/AdapterRegistry.js (Phase 3.2 Untracked New File)
+  [4] server/src/services/adapters/MistralAdapter.js (Phase 3.2 Untracked New File)
+  [5] server/src/services/adapters/OpenAIAdapter.js (Phase 3.2 Untracked New File)
+  [6] server/src/services/adapters/AnthropicAdapter.js (Phase 3.2 Untracked New File)
+  [7] server/src/services/adapters/GeminiAdapter.js (Phase 3.2 Untracked New File)
+  [8] server/src/services/adapters/index.js (Phase 3.2 Untracked New File)
+  [9] server/src/services/providerValidation.js (Tracked File Modified Relative to HEAD)
+  [10] server/src/middleware/errorHandler.js (Tracked File Modified Relative to HEAD)
+  [11] server/test/adapters.test.js (Phase 3.2 Untracked New File)
+  [12] server/src/controllers/sessionController.js (Tracked File Modified Relative to HEAD)
+  [13] server/src/controllers/chatController.js (Tracked File Modified Relative to HEAD)
+  [14] server/src/models/Session.js (Tracked File Modified Relative to HEAD)
+
+===============================================================================
+SECTION 1: TRACKED FILES DIFF RELATIVE TO HEAD (git diff HEAD)
+===============================================================================
+
+diff --git a/server/src/controllers/chatController.js b/server/src/controllers/chatController.js
+index dec005a..401edce 100644
+--- a/server/src/controllers/chatController.js
++++ b/server/src/controllers/chatController.js
+@@ -6,12 +6,13 @@ import mistralService from '../services/mistralService.js';
+ /**
+  * POST /api/chat/completions
+  * Dispatches a user prompt to the Mistral AI agent, preserving conversation context and message persistence.
++ * Strictly verifies authenticated user ownership of the session before persisting messages or invoking inference.
+  */
+ export async function handleChatCompletion(req, res, next) {
+   try {
+     const { sessionId, content } = req.body || {};
+ 
+-    // 1. Validate sessionId
++    // 1. Validate sessionId format
+     if (!sessionId || typeof sessionId !== 'string' || !mongoose.Types.ObjectId.isValid(sessionId)) {
+       return res.status(400).json({
+         error: {
+@@ -31,8 +32,22 @@ export async function handleChatCompletion(req, res, next) {
+       });
+     }
+ 
+-    // 3. Confirm that session exists
+-    const session = await Session.findById(sessionId);
++    // 3. Confirm authentication & session ownership
++    const userId = req.user?._id;
++    if (!userId) {
++      return res.status(401).json({
++        error: {
++          code: 'AUTHENTICATION_REQUIRED',
++          message: 'Authentication is required to send messages to a session.'
++        }
++      });
++    }
++
++    // 4. Confirm that session exists and belongs strictly to the authenticated user
++    const session = await Session.findOne({
++      _id: sessionId,
++      userId
++    });
+     if (!session) {
+       return res.status(404).json({
+         error: {
+@@ -42,7 +57,7 @@ export async function handleChatCompletion(req, res, next) {
+       });
+     }
+ 
+-    // 4. Persist the user's message
++    // 5. Persist the user's message
+     const userMessage = await Message.create({
+       sessionId: session._id,
+       content: content.trim(),
+@@ -51,7 +66,7 @@ export async function handleChatCompletion(req, res, next) {
+       isError: false
+     });
+ 
+-    // 5. Retrieve conversation history (chronological order)
++    // 6. Retrieve conversation history (chronological order)
+     // Note: This query already includes the newly saved userMessage at the end.
+     const historyDocs = await Message.find({ sessionId: session._id }).sort({ timestamp: 1 });
+ 
+@@ -60,7 +75,7 @@ export async function handleChatCompletion(req, res, next) {
+       content: doc.content
+     }));
+ 
+-    // 6. Send history to Mistral AI through the backend service
++    // 7. Send history to Mistral AI through the backend service
+     let completionResult;
+     try {
+       completionResult = await mistralService.sendChatCompletion(historyPayload, {
+@@ -86,7 +101,7 @@ export async function handleChatCompletion(req, res, next) {
+       });
+     }
+ 
+-    // 7. Persist the assistant response
++    // 8. Persist the assistant response
+     const assistantMessage = await Message.create({
+       sessionId: session._id,
+       content: completionResult.content,
+@@ -95,7 +110,7 @@ export async function handleChatCompletion(req, res, next) {
+       isError: false
+     });
+ 
+-    // 8. Return the assistant response message
++    // 9. Return the assistant response message
+     return res.status(200).json(assistantMessage);
+   } catch (error) {
+     return next(error);
+@@ -105,4 +120,3 @@ export async function handleChatCompletion(req, res, next) {
+ export default {
+   handleChatCompletion
+ };
+-
+diff --git a/server/src/controllers/sessionController.js b/server/src/controllers/sessionController.js
+index dbb4c40..2f9c7d0 100644
+--- a/server/src/controllers/sessionController.js
++++ b/server/src/controllers/sessionController.js
+@@ -4,13 +4,26 @@ import Message from '../models/Message.js';
+ 
+ /**
+  * POST /api/sessions
+- * Creates a new agent session with default values.
++ * Creates a new agent session strictly owned by the authenticated user.
+  */
+ export async function createSession(req, res, next) {
+   try {
++    const userId = req.user?._id;
++    if (!userId) {
++      return res.status(401).json({
++        error: {
++          code: 'AUTHENTICATION_REQUIRED',
++          message: 'Authentication is required to create a session.'
++        }
++      });
++    }
++
+     const { agentName, model } = req.body || {};
+ 
+-    const sessionData = {};
++    const sessionData = {
++      userId
++    };
++
+     if (typeof agentName === 'string' && agentName.trim()) {
+       sessionData.agentName = agentName.trim();
+     }
+@@ -26,9 +39,34 @@ export async function createSession(req, res, next) {
+   }
+ }
+ 
++/**
++ * GET /api/sessions
++ * Retrieves all sessions belonging strictly to the authenticated user.
++ */
++export async function listSessions(req, res, next) {
++  try {
++    const userId = req.user?._id;
++    if (!userId) {
++      return res.status(401).json({
++        error: {
++          code: 'AUTHENTICATION_REQUIRED',
++          message: 'Authentication is required to list sessions.'
++        }
++      });
++    }
++
++    const sessions = await Session.find({ userId }).sort({ createdAt: -1 });
++
++    return res.status(200).json({ sessions });
++  } catch (error) {
++    return next(error);
++  }
++}
++
+ /**
+  * GET /api/sessions/:id
+  * Retrieves a specific session and its chronological message history.
++ * Strictly scoped to the authenticated user; cross-tenant requests return 404.
+  */
+ export async function getSessionById(req, res, next) {
+   try {
+@@ -43,7 +81,21 @@ export async function getSessionById(req, res, next) {
+       });
+     }
+ 
+-    const session = await Session.findById(id);
++    const userId = req.user?._id;
++    if (!userId) {
++      return res.status(401).json({
++        error: {
++          code: 'AUTHENTICATION_REQUIRED',
++          message: 'Authentication is required to access a session.'
++        }
++      });
++    }
++
++    const session = await Session.findOne({
++      _id: id,
++      userId
++    });
++
+     if (!session) {
+       return res.status(404).json({
+         error: {
+@@ -67,6 +119,7 @@ export async function getSessionById(req, res, next) {
+ /**
+  * DELETE /api/sessions/:id/messages
+  * Clears message history for a given session while preserving the session entity.
++ * Strictly scoped to the authenticated user; cross-tenant requests return 404.
+  */
+ export async function clearSessionMessages(req, res, next) {
+   try {
+@@ -81,7 +134,21 @@ export async function clearSessionMessages(req, res, next) {
+       });
+     }
+ 
+-    const session = await Session.findById(id);
++    const userId = req.user?._id;
++    if (!userId) {
++      return res.status(401).json({
++        error: {
++          code: 'AUTHENTICATION_REQUIRED',
++          message: 'Authentication is required to clear session messages.'
++        }
++      });
++    }
++
++    const session = await Session.findOne({
++      _id: id,
++      userId
++    });
++
+     if (!session) {
+       return res.status(404).json({
+         error: {
+@@ -105,7 +172,7 @@ export async function clearSessionMessages(req, res, next) {
+ 
+ export default {
+   createSession,
++  listSessions,
+   getSessionById,
+   clearSessionMessages
+ };
+-
+diff --git a/server/src/middleware/errorHandler.js b/server/src/middleware/errorHandler.js
+index fab3bbd..00e117d 100644
+--- a/server/src/middleware/errorHandler.js
++++ b/server/src/middleware/errorHandler.js
+@@ -3,13 +3,23 @@
+  * Ensures consistent JSON responses and prevents credential or stack trace leakage.
+  */
+ export function errorHandler(err, req, res, next) {
+-  const status = err.status || err.statusCode || 500;
+-  const code = err.code || (status === 404 ? 'NOT_FOUND' : status === 400 ? 'BAD_REQUEST' : 'INTERNAL_SERVER_ERROR');
++  let status = err.status || err.statusCode || 500;
++  let code = err.code || (status === 404 ? 'NOT_FOUND' : status === 400 ? 'BAD_REQUEST' : 'INTERNAL_SERVER_ERROR');
+ 
+-  // Sanitize message: never expose raw bearer tokens or secret values
++  if (err.code === 'CRYPTO_INPUT_INVALID') {
++    status = 400;
++    code = 'CRYPTO_INPUT_INVALID';
++  } else if (err.code === 'DEK_UNWRAP_FAILED' || err.code === 'PAYLOAD_DECRYPT_FAILED') {
++    status = 500;
++  }
++
++  // Sanitize message: never expose raw bearer tokens, api keys, or sensitive fragments
+   let message = err.message || 'An unexpected error occurred';
+   if (typeof message === 'string') {
+     message = message.replace(/Bearer\s+[A-Za-z0-9_\-\.]+/gi, 'Bearer [REDACTED]');
++    message = message.replace(/x-goog-api-key:\s*[^\s,]+/gi, 'x-goog-api-key: [REDACTED]');
++    message = message.replace(/x-api-key:\s*[^\s,]+/gi, 'x-api-key: [REDACTED]');
++    message = message.replace(/key=[a-zA-Z0-9_\-\.]+/gi, 'key=[REDACTED]');
+   }
+ 
+   res.status(status).json({
+@@ -21,4 +31,3 @@ export function errorHandler(err, req, res, next) {
+ }
+ 
+ export default errorHandler;
+-
+diff --git a/server/src/models/Session.js b/server/src/models/Session.js
+index 29d9a88..833f6e1 100644
+--- a/server/src/models/Session.js
++++ b/server/src/models/Session.js
+@@ -2,6 +2,12 @@ import mongoose from 'mongoose';
+ 
+ const sessionSchema = new mongoose.Schema(
+   {
++    userId: {
++      type: mongoose.Schema.Types.ObjectId,
++      ref: 'User',
++      required: [true, 'User ID is required for session ownership'],
++      index: true
++    },
+     agentName: {
+       type: String,
+       default: 'Data analyst',
+@@ -40,6 +46,9 @@ const sessionSchema = new mongoose.Schema(
+   }
+ );
+ 
++// Compound index for chronological session retrieval per tenant user
++sessionSchema.index({ userId: 1, createdAt: -1 });
++
+ export const Session = mongoose.model('Session', sessionSchema);
+ export default Session;
+ 
+diff --git a/server/src/services/providerValidation.js b/server/src/services/providerValidation.js
+index 3cbd8a1..9afd4e2 100644
+--- a/server/src/services/providerValidation.js
++++ b/server/src/services/providerValidation.js
+@@ -1,15 +1,27 @@
+ const VALIDATION_TIMEOUT_MS = 6000;
+ 
+ /**
+- * Sanitizes an error message by stripping potential key fragments, headers, or connection strings.
++ * Sanitizes an error message by stripping potential key fragments, headers, or query parameters.
+  */
+-function sanitizeMessage(msg, rawKey) {
++export function sanitizeMessage(msg, rawKey) {
+   if (!msg || typeof msg !== 'string') return 'Unknown upstream error';
+   let clean = msg;
+   if (rawKey && rawKey.length > 5) {
+-    clean = clean.replaceAll(rawKey, '[REDACTED_API_KEY]');
++    clean = clean.replaceAll(rawKey.trim(), '[REDACTED_API_KEY]');
+   }
+-  return clean.replace(/bearer\s+[a-zA-Z0-9_\-\.]+/gi, 'Bearer [REDACTED]');
++  clean = clean.replace(/bearer\s+[a-zA-Z0-9_\-\.]+/gi, 'Bearer [REDACTED]');
++  clean = clean.replace(/x-goog-api-key:\s*[^\s,]+/gi, 'x-goog-api-key: [REDACTED]');
++  clean = clean.replace(/x-api-key:\s*[^\s,]+/gi, 'x-api-key: [REDACTED]');
++  clean = clean.replace(/key=[a-zA-Z0-9_\-\.]+/gi, 'key=[REDACTED]');
++  return clean;
++}
++
++/**
++ * Helper to check if an upstream error message indicates credential expiration.
++ */
++function isExpiredError(message) {
++  if (!message || typeof message !== 'string') return false;
++  return /expired|token_expired|key_expired/i.test(message);
+ }
+ 
+ /**
+@@ -38,11 +50,16 @@ async function validateMistral(apiKey) {
+     }
+ 
+     if (res.status === 401) {
++      const errData = await res.json().catch(() => ({}));
++      const reason = errData?.message || '';
++      const expired = isExpiredError(reason);
+       return {
+         valid: false,
+-        status: 'invalid',
+-        code: 'INVALID_KEY',
+-        message: 'Invalid Mistral API key. Please check your credentials.'
++        status: expired ? 'expired' : 'invalid',
++        code: expired ? 'KEY_EXPIRED' : 'INVALID_KEY',
++        message: expired
++          ? 'Mistral API key has expired. Please refresh your credentials.'
++          : 'Invalid Mistral API key. Please check your credentials.'
+       };
+     }
+ 
+@@ -57,10 +74,10 @@ async function validateMistral(apiKey) {
+ 
+     if (res.status === 429) {
+       return {
+-        valid: true, // Key is valid, but rate limited
++        valid: false,
+         status: 'rate_limited',
+         code: 'RATE_LIMITED',
+-        message: 'Mistral rate limit exceeded. Key is valid but currently throttled.'
++        message: 'Mistral rate limit exceeded. Key is currently throttled.'
+       };
+     }
+ 
+@@ -91,14 +108,16 @@ async function validateMistral(apiKey) {
+ /**
+  * Validates a Google Gemini API key against Google Generative Language models endpoint.
+  * Zero-cost metadata query.
++ * USES x-goog-api-key HEADER: API key is NEVER placed in URL parameters.
+  */
+ async function validateGemini(apiKey) {
+   try {
+-    const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey.trim())}`;
++    const url = 'https://generativelanguage.googleapis.com/v1beta/models';
+     const res = await fetch(url, {
+       method: 'GET',
+       headers: {
+-        'Content-Type': 'application/json'
++        'Content-Type': 'application/json',
++        'x-goog-api-key': apiKey.trim()
+       },
+       signal: AbortSignal.timeout(VALIDATION_TIMEOUT_MS)
+     });
+@@ -114,20 +133,21 @@ async function validateGemini(apiKey) {
+       };
+     }
+ 
+-    if (res.status === 400 || res.status === 403) {
++    if (res.status === 400 || res.status === 401 || res.status === 403) {
+       const errData = await res.json().catch(() => ({}));
+       const reason = errData?.error?.message || 'Invalid API key';
++      const expired = isExpiredError(reason);
+       return {
+         valid: false,
+-        status: 'invalid',
+-        code: 'INVALID_KEY',
++        status: expired ? 'expired' : 'invalid',
++        code: expired ? 'KEY_EXPIRED' : 'INVALID_KEY',
+         message: sanitizeMessage(`Google Gemini verification failed: ${reason}`, apiKey)
+       };
+     }
+ 
+     if (res.status === 429) {
+       return {
+-        valid: true,
++        valid: false,
+         status: 'rate_limited',
+         code: 'RATE_LIMITED',
+         message: 'Google Gemini quota or rate limit exceeded.'
+@@ -184,20 +204,25 @@ async function validateOpenAI(apiKey) {
+     }
+ 
+     if (res.status === 401) {
++      const errData = await res.json().catch(() => ({}));
++      const reason = errData?.error?.message || '';
++      const expired = isExpiredError(reason);
+       return {
+         valid: false,
+-        status: 'invalid',
+-        code: 'INVALID_KEY',
+-        message: 'Invalid OpenAI API key. Please check your credentials.'
++        status: expired ? 'expired' : 'invalid',
++        code: expired ? 'KEY_EXPIRED' : 'INVALID_KEY',
++        message: expired
++          ? 'OpenAI API key has expired. Please check your account.'
++          : 'Invalid OpenAI API key. Please check your credentials.'
+       };
+     }
+ 
+     if (res.status === 429) {
+       return {
+-        valid: true,
++        valid: false,
+         status: 'rate_limited',
+         code: 'RATE_LIMITED',
+-        message: 'OpenAI rate limit or usage quota exceeded. Key is valid.'
++        message: 'OpenAI rate limit or usage quota exceeded.'
+       };
+     }
+ 
+@@ -252,11 +277,16 @@ async function validateAnthropic(apiKey) {
+     }
+ 
+     if (res.status === 401) {
++      const errData = await res.json().catch(() => ({}));
++      const reason = errData?.error?.message || '';
++      const expired = isExpiredError(reason);
+       return {
+         valid: false,
+-        status: 'invalid',
+-        code: 'INVALID_KEY',
+-        message: 'Invalid Anthropic API key. Authentication failed.'
++        status: expired ? 'expired' : 'invalid',
++        code: expired ? 'KEY_EXPIRED' : 'INVALID_KEY',
++        message: expired
++          ? 'Anthropic API key has expired. Please refresh your credentials.'
++          : 'Invalid Anthropic API key. Authentication failed.'
+       };
+     }
+ 
+@@ -271,10 +301,10 @@ async function validateAnthropic(apiKey) {
+ 
+     if (res.status === 429) {
+       return {
+-        valid: true,
++        valid: false,
+         status: 'rate_limited',
+         code: 'RATE_LIMITED',
+-        message: 'Anthropic rate limit exceeded. Key is valid.'
++        message: 'Anthropic rate limit exceeded.'
+       };
+     }
+
+===============================================================================
+SECTION 2: COMPLETE SOURCE CODE OF ALL 14 EVIDENCE FILES
+===============================================================================
+
+===============================================================================
+FILE: server/src/services/adapters/BaseAdapter.js
+===============================================================================
+import { InferenceError, INFERENCE_ERROR_CODES } from './InferenceError.js';
+
+const ALLOWED_REQUEST_FIELDS = [
+  'messages',
+  'model',
+  'systemInstruction',
+  'temperature',
+  'maxTokens',
+  'timeoutMs',
+  'providerOptions'
+];
+
+export const SUPPORTED_PROVIDER_OPTIONS = {
+  mistral: {
+    safe_prompt: (v) => typeof v === 'boolean',
+    random_seed: (v) => Number.isInteger(v) && v >= 0
+  },
+  openai: {
+    user: (v) => typeof v === 'string' && v.trim().length > 0,
+    seed: (v) => Number.isInteger(v)
+  },
+  anthropic: {
+    top_k: (v) => Number.isInteger(v) && v > 0
+  },
+  gemini: {
+    topK: (v) => Number.isInteger(v) && v > 0
+  }
+};
+
+export const SECURITY_SENSITIVE_KEYS = [
+  'apikey',
+  'api_key',
+  'key',
+  'token',
+  'headers',
+  'header',
+  'url',
+  'endpoint',
+  'baseurl',
+  'base_url',
+  'signal',
+  'timeout',
+  'timeoutms',
+  'model',
+  'messages',
+  'auth',
+  'authorization'
+];
+
+/**
+ * Normalizes finish reason across providers to a consistent enum.
+ * Supported values: 'stop', 'length', 'content_filter', 'unknown'.
+ */
+export function normalizeFinishReason(reason) {
+  if (!reason || typeof reason !== 'string') return 'unknown';
+  const lower = reason.toLowerCase();
+  if (lower === 'stop' || lower === 'end_turn' || lower === 'stop_sequence') return 'stop';
+  if (lower === 'length' || lower === 'max_tokens' || lower === 'max_output_tokens') return 'length';
+  if (
+    lower === 'content_filter' ||
+    lower === 'safety' ||
+    lower === 'blocked' ||
+    lower === 'recitation' ||
+    lower === 'blocklist' ||
+    lower === 'prohibited_content' ||
+    lower === 'spii'
+  ) {
+    return 'content_filter';
+  }
+  return 'unknown';
+}
+
+/**
+ * Abstract Base Class for multi-provider inference adapters.
+ * Implements deterministic parameter validation, credential verification,
+ * request pre-processing, full lifecycle execution, and safe metadata construction.
+ */
+export class BaseAdapter {
+  /**
+   * @param {string} provider - Provider identifier ('mistral', 'openai', 'anthropic', 'gemini')
+   * @param {Object} [config] - Adapter configuration
+   * @param {string} [config.defaultModel] - Optional default model identifier
+   * @param {number} [config.timeoutMs] - Default timeout in milliseconds (default: 60000)
+   */
+  constructor(provider, config = {}) {
+    if (!provider || typeof provider !== 'string') {
+      throw new Error('Adapter must be instantiated with a valid provider identifier.');
+    }
+    this.provider = provider.toLowerCase().trim();
+    this.defaultModel = typeof config.defaultModel === 'string' && config.defaultModel.trim()
+      ? config.defaultModel.trim()
+      : null;
+    this.defaultTimeoutMs = typeof config.timeoutMs === 'number' && config.timeoutMs > 0
+      ? config.timeoutMs
+      : 60000;
+  }
+
+  /**
+   * Resolves the target model without silent substitution.
+   * Throws explicit CONFIG_ERROR if neither request model nor configured defaultModel exists.
+   */
+  resolveModel(request) {
+    const requestedModel = request?.model;
+    if (requestedModel !== undefined && requestedModel !== null) {
+      if (typeof requestedModel !== 'string' || !requestedModel.trim()) {
+        throw InferenceError.configError(
+          `Invalid model identifier specified for provider '${this.provider}'. Model must be a non-empty string.`,
+          this.provider
+        );
+      }
+      return requestedModel.trim();
+    }
+
+    if (this.defaultModel) {
+      return this.defaultModel;
+    }
+
+    throw InferenceError.configError(
+      `Model identifier must be explicitly specified for provider '${this.provider}'. Neither request model nor adapter defaultModel was configured.`,
+      this.provider
+    );
+  }
+
+  /**
+   * Validates explicit credential presence.
+   * STRICT: Never reads process.env or falls back to shared credentials.
+   */
+  validateApiKey(options) {
+    const key = options?.apiKey;
+    if (!key || typeof key !== 'string' || !key.trim()) {
+      throw InferenceError.missingCredentials(this.provider);
+    }
+    return key.trim();
+  }
+
+  /**
+   * Validates and normalizes request parameters into a consistent structure.
+   * STRICT: Rejects any unsupported generation or top-level request parameters (P32-02).
+   */
+  normalizeRequest(request, options) {
+    const apiKey = this.validateApiKey(options);
+
+    if (!request || typeof request !== 'object' || Array.isArray(request)) {
+      throw InferenceError.configError('Inference request payload must be a non-array object.', this.provider);
+    }
+
+    // 1. P32-02: Strictly reject unknown generation or request parameters
+    const requestKeys = Object.keys(request);
+    for (const key of requestKeys) {
+      if (!ALLOWED_REQUEST_FIELDS.includes(key)) {
+        throw InferenceError.configError(
+          `Unsupported request parameter '${key}'. Allowed parameters: ${ALLOWED_REQUEST_FIELDS.join(', ')}.`,
+          this.provider
+        );
+      }
+    }
+
+    // 2. Validate providerOptions if provided (P32-R01)
+    let validatedProviderOptions = {};
+    if (request.providerOptions !== undefined && request.providerOptions !== null) {
+      if (typeof request.providerOptions !== 'object' || Array.isArray(request.providerOptions)) {
+        throw InferenceError.configError(
+          `providerOptions for provider '${this.provider}' must be a plain object.`,
+          this.provider
+        );
+      }
+
+      const topKeys = Object.keys(request.providerOptions);
+      if (topKeys.length > 0) {
+        for (const topKey of topKeys) {
+          const lowerKey = topKey.toLowerCase().trim();
+          if (SECURITY_SENSITIVE_KEYS.includes(lowerKey)) {
+            throw InferenceError.configError(
+              `Security-sensitive parameter '${topKey}' cannot be specified via providerOptions.`,
+              this.provider
+            );
+          }
+          if (lowerKey !== this.provider) {
+            if (['mistral', 'openai', 'anthropic', 'gemini'].includes(lowerKey)) {
+              throw InferenceError.configError(
+                `Cross-provider options for '${topKey}' cannot be used with adapter '${this.provider}'.`,
+                this.provider
+              );
+            }
+            throw InferenceError.configError(
+              `providerOptions must be namespaced under '${this.provider}'. Unexpected key '${topKey}'.`,
+              this.provider
+            );
+          }
+
+          const rawOptions = request.providerOptions[topKey];
+          if (!rawOptions || typeof rawOptions !== 'object' || Array.isArray(rawOptions)) {
+            throw InferenceError.configError(
+              `providerOptions.${topKey} must be a plain object.`,
+              this.provider
+            );
+          }
+
+          const supported = SUPPORTED_PROVIDER_OPTIONS[this.provider] || {};
+          const supportedKeys = Object.keys(supported);
+          const nestedKeys = Object.keys(rawOptions);
+
+          for (const optKey of nestedKeys) {
+            const lowerOptKey = optKey.toLowerCase().trim();
+            if (SECURITY_SENSITIVE_KEYS.includes(lowerOptKey)) {
+              throw InferenceError.configError(
+                `Security-sensitive parameter '${optKey}' cannot be specified via providerOptions.`,
+                this.provider
+              );
+            }
+            if (!supportedKeys.includes(optKey)) {
+              throw InferenceError.configError(
+                `Unsupported provider option '${optKey}' for provider '${this.provider}'. Supported options: ${supportedKeys.join(', ')}.`,
+                this.provider
+              );
+            }
+            const validator = supported[optKey];
+            const optVal = rawOptions[optKey];
+            if (!validator(optVal)) {
+              throw InferenceError.configError(
+                `Invalid value for provider option '${optKey}' on provider '${this.provider}'.`,
+                this.provider
+              );
+            }
+            validatedProviderOptions[optKey] = optVal;
+          }
+        }
+      }
+    }
+
+    // 3. Resolve model
+    const resolvedModel = this.resolveModel(request);
+
+    // 4. Validate messages array
+    if (!Array.isArray(request.messages) || request.messages.length === 0) {
+      throw InferenceError.configError('Messages must be a non-empty array of message objects.', this.provider);
+    }
+
+    // 5. Validate individual messages and extract system instructions deterministically
+    const systemInstructionParts = [];
+    if (typeof request.systemInstruction === 'string' && request.systemInstruction.trim()) {
+      systemInstructionParts.push(request.systemInstruction.trim());
+    }
+
+    const chatMessages = [];
+    const ALLOWED_ROLES = ['system', 'user', 'assistant'];
+
+    for (let i = 0; i < request.messages.length; i++) {
+      const msg = request.messages[i];
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+        throw InferenceError.configError(`Message at index ${i} must be a valid message object.`, this.provider);
+      }
+      if (!ALLOWED_ROLES.includes(msg.role)) {
+        throw InferenceError.configError(
+          `Message at index ${i} has unauthorized role '${msg.role}'. Allowed roles: ${ALLOWED_ROLES.join(', ')}.`,
+          this.provider
+        );
+      }
+      if (typeof msg.content !== 'string') {
+        throw InferenceError.configError(`Message at index ${i} content must be a string.`, this.provider);
+      }
+
+      if (msg.role === 'system') {
+        if (msg.content.trim()) {
+          systemInstructionParts.push(msg.content.trim());
+        }
+      } else {
+        chatMessages.push({
+          role: msg.role,
+          content: msg.content
+        });
+      }
+    }
+
+    // Ensure at least one user or assistant message is provided
+    if (chatMessages.length === 0) {
+      throw InferenceError.configError(
+        'At least one user or assistant message must be provided in conversation history.',
+        this.provider
+      );
+    }
+
+    // Combine all system instructions in order of appearance
+    const combinedSystemInstruction = systemInstructionParts.length > 0
+      ? systemInstructionParts.join('\n\n')
+      : null;
+
+    // 6. Validate optional generation parameters
+    let temperature;
+    if (request.temperature !== undefined && request.temperature !== null) {
+      if (typeof request.temperature !== 'number' || isNaN(request.temperature) || request.temperature < 0 || request.temperature > 2) {
+        throw InferenceError.configError(
+          `Temperature for provider '${this.provider}' must be a number between 0.0 and 2.0.`,
+          this.provider
+        );
+      }
+      temperature = request.temperature;
+    }
+
+    let maxTokens;
+    if (request.maxTokens !== undefined && request.maxTokens !== null) {
+      if (typeof request.maxTokens !== 'number' || !Number.isInteger(request.maxTokens) || request.maxTokens <= 0) {
+        throw InferenceError.configError(
+          `maxTokens for provider '${this.provider}' must be a positive integer.`,
+          this.provider
+        );
+      }
+      maxTokens = request.maxTokens;
+    }
+
+    let timeoutMs = this.defaultTimeoutMs;
+    if (request.timeoutMs !== undefined && request.timeoutMs !== null) {
+      if (typeof request.timeoutMs !== 'number' || !Number.isInteger(request.timeoutMs) || request.timeoutMs <= 0) {
+        throw InferenceError.configError(
+          `timeoutMs for provider '${this.provider}' must be a positive integer.`,
+          this.provider
+        );
+      }
+      timeoutMs = request.timeoutMs;
+    }
+
+    return {
+      apiKey,
+      resolvedModel,
+      combinedSystemInstruction,
+      chatMessages,
+      temperature,
+      maxTokens,
+      timeoutMs,
+      providerOptions: validatedProviderOptions
+    };
+  }
+
+  /**
+   * P32-03: Executes HTTP request with full lifecycle error normalization.
+   * Guards fetch invocation, body streaming/reading, and JSON parsing in a unified boundary.
+   */
+  async executeHttpRequest(url, fetchOptions, timeoutMs, apiKey) {
+    let response;
+    let rawBody;
+
+    try {
+      response = await fetch(url, {
+        ...fetchOptions,
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      rawBody = await response.text();
+    } catch (networkOrTimeoutErr) {
+      if (networkOrTimeoutErr.name === 'TimeoutError' || networkOrTimeoutErr.name === 'AbortError') {
+        throw InferenceError.timeout(this.provider, timeoutMs, apiKey);
+      }
+      throw InferenceError.networkError(this.provider, apiKey);
+    }
+
+    if (!response.ok) {
+      throw InferenceError.fromHttpStatus(this.provider, response.status, rawBody, apiKey);
+    }
+
+    if (!rawBody || !rawBody.trim()) {
+      throw InferenceError.malformedResponse(this.provider, apiKey);
+    }
+
+    try {
+      return JSON.parse(rawBody);
+    } catch {
+      throw InferenceError.malformedResponse(this.provider, apiKey);
+    }
+  }
+
+  /**
+   * Validates generated text from upstream responses.
+   * Rejects missing, non-string, or empty text.
+   */
+  validateGeneratedText(text, apiKey) {
+    if (typeof text !== 'string') {
+      throw InferenceError.malformedResponse(this.provider, apiKey);
+    }
+    if (!text.trim()) {
+      throw InferenceError.malformedResponse(this.provider, apiKey);
+    }
+    return text;
+  }
+
+  /**
+   * Constructs safe normalized response metadata.
+   * STRICT: Never attaches raw upstream response bodies.
+   */
+  buildNormalizedResponse({ model, text, finishReason, usage, safeMetadata = {} }) {
+    return {
+      provider: this.provider,
+      model,
+      text,
+      finishReason: normalizeFinishReason(finishReason),
+      usage: {
+        promptTokens: typeof usage?.promptTokens === 'number' ? usage.promptTokens : undefined,
+        completionTokens: typeof usage?.completionTokens === 'number' ? usage.completionTokens : undefined,
+        totalTokens: typeof usage?.totalTokens === 'number' ? usage.totalTokens : undefined
+      },
+      metadata: {
+        provider: this.provider,
+        model,
+        ...safeMetadata
+      }
+    };
+  }
+
+  /**
+   * Abstract inference execution method to be implemented by concrete adapters.
+   *
+   * @param {Object} request - Normalized request object
+   * @param {Object} options - Adapter options containing explicit { apiKey }
+   * @returns {Promise<NormalizedResponse>}
+   */
+  async generateCompletion(request, options) {
+    throw new Error(`generateCompletion() must be implemented by adapter '${this.provider}'.`);
+  }
+}
+
+export default BaseAdapter;
+
+===============================================================================
+FILE: server/src/services/adapters/InferenceError.js
+===============================================================================
+import { sanitizeMessage } from '../providerValidation.js';
+
+export const INFERENCE_ERROR_CODES = {
+  CONFIG_ERROR: 'CONFIG_ERROR',
+  MISSING_CREDENTIALS: 'MISSING_CREDENTIALS',
+  AUTH_FAILED: 'AUTH_FAILED',
+  PERMISSION_DENIED: 'PERMISSION_DENIED',
+  RATE_LIMITED: 'RATE_LIMITED',
+  INVALID_REQUEST: 'INVALID_REQUEST',
+  CONTEXT_LENGTH_EXCEEDED: 'CONTEXT_LENGTH_EXCEEDED',
+  CONTENT_FILTER: 'CONTENT_FILTER',
+  PROVIDER_UNAVAILABLE: 'PROVIDER_UNAVAILABLE',
+  NETWORK_ERROR: 'NETWORK_ERROR',
+  TIMEOUT: 'TIMEOUT',
+  MALFORMED_RESPONSE: 'MALFORMED_RESPONSE',
+  UNKNOWN_ERROR: 'UNKNOWN_ERROR'
+};
+
+export const STANDARD_PUBLIC_MESSAGES = {
+  CONFIG_ERROR: 'Invalid inference configuration or request parameters.',
+  MISSING_CREDENTIALS: 'API credentials are required and must be explicitly provided.',
+  AUTH_FAILED: 'Authentication failed with the upstream AI provider. Please verify your credentials.',
+  PERMISSION_DENIED: 'Permission denied by the upstream AI provider for the requested model or operation.',
+  RATE_LIMITED: 'Upstream rate limit or usage quota exceeded. Please retry later.',
+  INVALID_REQUEST: 'The request format or parameters were rejected by the upstream AI provider.',
+  CONTEXT_LENGTH_EXCEEDED: 'The conversation context exceeds the maximum token length supported by this model.',
+  CONTENT_FILTER: 'The request or response was blocked by upstream safety and content moderation filters.',
+  PROVIDER_UNAVAILABLE: 'The upstream AI service is temporarily unavailable. Please retry later.',
+  NETWORK_ERROR: 'Network communication with the upstream AI provider failed.',
+  TIMEOUT: 'The inference request timed out waiting for the upstream provider.',
+  MALFORMED_RESPONSE: 'Invalid, malformed, or empty response received from the upstream provider.',
+  UNKNOWN_ERROR: 'An unexpected error occurred during inference execution.'
+};
+
+export const ALLOWED_CONTENT_FILTER_REASONS = [
+  'SAFETY',
+  'RECITATION',
+  'BLOCKLIST',
+  'PROHIBITED_CONTENT',
+  'SPII',
+  'OTHER',
+  'CONTENT_FILTER'
+];
+
+/**
+ * Strips raw secrets, authorization headers, and token-like patterns from any string.
+ *
+ * @param {string|object} input - Text or object to sanitize
+ * @param {string} [rawKey] - Raw API key to explicitly excise
+ * @returns {string} Sanitized string
+ */
+export function sanitizeDiagnostics(input, rawKey) {
+  if (input === null || input === undefined) return '';
+  let text = typeof input === 'string' ? input : JSON.stringify(input);
+
+  // Apply baseline providerValidation sanitizer
+  text = sanitizeMessage(text, rawKey);
+
+  // Additional defense-in-depth sanitization:
+  // Redact general API key formats (e.g. OpenAI sk-..., Anthropic sk-ant-..., Google AIzaSy...)
+  text = text.replace(/sk-[a-zA-Z0-9_\-\.]{15,}/gi, 'sk-[REDACTED]');
+  text = text.replace(/AIzaSy[a-zA-Z0-9_\-]{20,}/g, 'AIzaSy[REDACTED]');
+  text = text.replace(/anthropic-version:\s*[^\s,]+/gi, 'anthropic-version: [REDACTED]');
+  text = text.replace(/authorization:\s*[^\s,]+/gi, 'Authorization: [REDACTED]');
+
+  // Strip HTML error page tags (e.g. from cloud reverse proxies / 502 HTML pages)
+  text = text.replace(/<[^>]*>/g, ' ');
+  text = text.replace(/\s+/g, ' ').trim();
+
+  return text;
+}
+
+/**
+ * Standard normalized error representation for all AI inference adapters.
+ * Strictly separates public error messages from internal diagnostic information.
+ * Guarantees zero credential, prompt, or raw provider payload leakage.
+ */
+export class InferenceError extends Error {
+  /**
+   * @param {string} [message] - Safe public error description
+   * @param {string} [code] - Standardized error code from INFERENCE_ERROR_CODES
+   * @param {Object} [options] - Additional error options
+   * @param {string} [options.provider] - Provider identifier ('mistral', 'openai', 'anthropic', 'gemini')
+   * @param {number} [options.status] - Corresponding HTTP status code (400, 401, 403, 429, 500, 502, 504)
+   * @param {string} [options.apiKey] - Raw API key used in call (for explicit redaction)
+   * @param {string} [options.reasonCategory] - Allowlisted safe diagnostic category (never raw bodies)
+   */
+  constructor(message, code = INFERENCE_ERROR_CODES.UNKNOWN_ERROR, options = {}) {
+    const validCode = Object.values(INFERENCE_ERROR_CODES).includes(code)
+      ? code
+      : INFERENCE_ERROR_CODES.UNKNOWN_ERROR;
+
+    const rawKey = options.apiKey || '';
+    // Public message: use provided sanitized message or fall back to standard safe message
+    const publicMsg = message && typeof message === 'string' && message.trim()
+      ? sanitizeDiagnostics(message, rawKey)
+      : STANDARD_PUBLIC_MESSAGES[validCode] || STANDARD_PUBLIC_MESSAGES.UNKNOWN_ERROR;
+
+    super(publicMsg);
+    this.name = 'InferenceError';
+    this.code = validCode;
+    this.provider = options.provider ? String(options.provider).toLowerCase().trim() : 'unknown';
+    this.status = typeof options.status === 'number' ? options.status : 500;
+
+    // Allowlisted, non-sensitive category for internal diagnostics (e.g. 'CONTEXT_LENGTH', 'SAFETY')
+    if (options.reasonCategory && typeof options.reasonCategory === 'string') {
+      this.reasonCategory = sanitizeDiagnostics(options.reasonCategory, rawKey);
+    }
+
+    // Sanitize stack trace if present
+    if (this.stack) {
+      this.stack = sanitizeDiagnostics(this.stack, rawKey);
+    }
+  }
+
+  /**
+   * Factory method for missing or empty credentials.
+   */
+  static missingCredentials(provider) {
+    return new InferenceError(
+      STANDARD_PUBLIC_MESSAGES.MISSING_CREDENTIALS,
+      INFERENCE_ERROR_CODES.MISSING_CREDENTIALS,
+      { provider, status: 401 }
+    );
+  }
+
+  /**
+   * Factory method for configuration errors.
+   */
+  static configError(message, provider = 'unknown') {
+    return new InferenceError(
+      message || STANDARD_PUBLIC_MESSAGES.CONFIG_ERROR,
+      INFERENCE_ERROR_CODES.CONFIG_ERROR,
+      { provider, status: 400 }
+    );
+  }
+
+  /**
+   * Factory method for timeout errors.
+   */
+  static timeout(provider, timeoutMs, apiKey) {
+    return new InferenceError(
+      STANDARD_PUBLIC_MESSAGES.TIMEOUT,
+      INFERENCE_ERROR_CODES.TIMEOUT,
+      { provider, status: 504, apiKey, reasonCategory: `TIMEOUT_${timeoutMs}MS` }
+    );
+  }
+
+  /**
+   * Factory method for network or socket connectivity failures.
+   */
+  static networkError(provider, apiKey) {
+    return new InferenceError(
+      STANDARD_PUBLIC_MESSAGES.NETWORK_ERROR,
+      INFERENCE_ERROR_CODES.NETWORK_ERROR,
+      { provider, status: 502, apiKey }
+    );
+  }
+
+  /**
+   * Factory method for malformed, non-JSON, or empty responses from provider.
+   */
+  static malformedResponse(provider, apiKey) {
+    return new InferenceError(
+      STANDARD_PUBLIC_MESSAGES.MALFORMED_RESPONSE,
+      INFERENCE_ERROR_CODES.MALFORMED_RESPONSE,
+      { provider, status: 502, apiKey }
+    );
+  }
+
+  /**
+   * Factory method for safety / content filter rejections (P32-04, P32-R03).
+   * Strictly allowlists internal reason categories; never exposes arbitrary provider text.
+   */
+  static contentFilter(provider, blockReason, apiKey) {
+    const rawReason = blockReason ? String(blockReason).toUpperCase().trim() : 'CONTENT_FILTER';
+    const safeReason = ALLOWED_CONTENT_FILTER_REASONS.includes(rawReason) ? rawReason : 'CONTENT_FILTER';
+    return new InferenceError(
+      STANDARD_PUBLIC_MESSAGES.CONTENT_FILTER,
+      INFERENCE_ERROR_CODES.CONTENT_FILTER,
+      {
+        provider,
+        status: 400,
+        apiKey,
+        reasonCategory: safeReason
+      }
+    );
+  }
+
+  /**
+   * Maps upstream HTTP error responses to standardized, safe InferenceError instances.
+   * STRICT: Never exposes raw provider response bodies or arbitrary messages in public fields.
+   */
+  static fromHttpStatus(provider, status, rawErrorText, apiKey) {
+    const rawStr = typeof rawErrorText === 'string'
+      ? rawErrorText
+      : (rawErrorText?.message || rawErrorText?.error?.message || '');
+
+    const isContextLength = /context[_\s-]?length|maximum[_\s-]?context|token[_\s-]?limit|max[_\s-]?tokens|too_many_tokens/i.test(rawStr);
+    const isSafety = /safety|blocked|harmful|policy|content[_\s-]?filter/i.test(rawStr);
+
+    let code;
+    let mappedStatus;
+    let reasonCategory;
+
+    if (status === 401) {
+      code = INFERENCE_ERROR_CODES.AUTH_FAILED;
+      mappedStatus = 401;
+      reasonCategory = 'UPSTREAM_AUTH_FAILED';
+    } else if (status === 403) {
+      code = INFERENCE_ERROR_CODES.PERMISSION_DENIED;
+      mappedStatus = 403;
+      reasonCategory = 'UPSTREAM_PERMISSION_DENIED';
+    } else if (status === 429) {
+      code = INFERENCE_ERROR_CODES.RATE_LIMITED;
+      mappedStatus = 429;
+      reasonCategory = 'UPSTREAM_RATE_LIMITED';
+    } else if (status === 400) {
+      if (isContextLength) {
+        code = INFERENCE_ERROR_CODES.CONTEXT_LENGTH_EXCEEDED;
+        mappedStatus = 400;
+        reasonCategory = 'CONTEXT_LENGTH_EXCEEDED';
+      } else if (isSafety) {
+        code = INFERENCE_ERROR_CODES.CONTENT_FILTER;
+        mappedStatus = 400;
+        reasonCategory = 'CONTENT_FILTER';
+      } else {
+        code = INFERENCE_ERROR_CODES.INVALID_REQUEST;
+        mappedStatus = 400;
+        reasonCategory = 'INVALID_REQUEST';
+      }
+    } else if (status === 404) {
+      code = INFERENCE_ERROR_CODES.CONFIG_ERROR;
+      mappedStatus = 404;
+      reasonCategory = 'MODEL_NOT_FOUND';
+    } else if (status >= 500 && status <= 599) {
+      code = INFERENCE_ERROR_CODES.PROVIDER_UNAVAILABLE;
+      mappedStatus = 502;
+      reasonCategory = `UPSTREAM_${status}`;
+    } else {
+      code = INFERENCE_ERROR_CODES.UNKNOWN_ERROR;
+      mappedStatus = status >= 400 && status < 600 ? status : 502;
+      reasonCategory = `HTTP_${status}`;
+    }
+
+    return new InferenceError(STANDARD_PUBLIC_MESSAGES[code], code, {
+      provider,
+      status: mappedStatus,
+      apiKey,
+      reasonCategory
+    });
+  }
+
+  /**
+   * Safe serialization: strictly returns public, non-sensitive fields.
+   * Guarantees zero credential, prompt, or raw upstream body leakage in client-facing JSON.
+   */
+  toJSON() {
+    return {
+      name: this.name,
+      code: this.code,
+      provider: this.provider,
+      status: this.status,
+      message: this.message
+    };
+  }
+}
+
+export default InferenceError;
+
+===============================================================================
+FILE: server/src/services/adapters/AdapterRegistry.js
+===============================================================================
+import { SUPPORTED_PROVIDERS } from '../../models/ApiKey.js';
+import { InferenceError } from './InferenceError.js';
+import { MistralAdapter } from './MistralAdapter.js';
+import { OpenAIAdapter } from './OpenAIAdapter.js';
+import { AnthropicAdapter } from './AnthropicAdapter.js';
+import { GeminiAdapter } from './GeminiAdapter.js';
+
+/**
+ * Registry and factory for multi-provider inference adapters.
+ * Strictly allowlists supported providers and prevents silent fallbacks or credential leakage.
+ * Validates adapter instances during registration (P32-06).
+ */
+export class AdapterRegistry {
+  /**
+   * @param {Object} [config] - Optional configuration overrides per provider
+   */
+  constructor(config = {}) {
+    this.adapters = new Map();
+    this.config = config;
+
+    // Initialize default instances for supported providers
+    this.registerAdapter('mistral', new MistralAdapter(config.mistral || {}));
+    this.registerAdapter('openai', new OpenAIAdapter(config.openai || {}));
+    this.registerAdapter('anthropic', new AnthropicAdapter(config.anthropic || {}));
+    this.registerAdapter('gemini', new GeminiAdapter(config.gemini || {}));
+  }
+
+  /**
+   * Registers or overrides an adapter instance for a supported provider.
+   * STRICT: Validates that the adapter implements generateCompletion and matches provider identity (P32-06).
+   */
+  registerAdapter(provider, adapter) {
+    if (!provider || typeof provider !== 'string' || !provider.trim()) {
+      throw InferenceError.configError('Provider identifier must be a valid non-empty string.');
+    }
+    const normalized = provider.toLowerCase().trim();
+    if (!SUPPORTED_PROVIDERS.includes(normalized)) {
+      throw InferenceError.configError(
+        `Cannot register adapter for unsupported provider '${provider}'. Supported providers are: ${SUPPORTED_PROVIDERS.join(', ')}.`
+      );
+    }
+
+    // P32-06: Strict validation of adapter instance
+    if (!adapter || typeof adapter !== 'object') {
+      throw InferenceError.configError(
+        `Adapter for provider '${normalized}' must be a non-null object.`
+      );
+    }
+
+    if (typeof adapter.generateCompletion !== 'function') {
+      throw InferenceError.configError(
+        `Adapter for provider '${normalized}' must implement a callable generateCompletion() method.`
+      );
+    }
+
+    // P32-06 & P32-R02: Require and validate adapter provider identity
+    if (typeof adapter.provider !== 'string' || !adapter.provider.trim()) {
+      throw InferenceError.configError(
+        `Adapter for provider '${normalized}' must declare a non-empty string 'provider' property.`
+      );
+    }
+
+    const adapterProvider = adapter.provider.toLowerCase().trim();
+    if (adapterProvider !== normalized) {
+      throw InferenceError.configError(
+        `Provider identity mismatch: adapter declares provider '${adapter.provider}', but was registered as '${normalized}'.`
+      );
+    }
+
+    this.adapters.set(normalized, adapter);
+  }
+
+  /**
+   * Checks whether a provider identifier is supported.
+   */
+  isSupported(provider) {
+    if (!provider || typeof provider !== 'string') return false;
+    return SUPPORTED_PROVIDERS.includes(provider.toLowerCase().trim());
+  }
+
+  /**
+   * Returns list of supported provider identifiers.
+   */
+  getSupportedProviders() {
+    return [...SUPPORTED_PROVIDERS];
+  }
+
+  /**
+   * Resolves an adapter for a given provider.
+   * STRICT: Throws CONFIG_ERROR if provider is unknown or unsupported.
+   * Never falls back to a default or alternative provider.
+   */
+  getAdapter(provider) {
+    if (!provider || typeof provider !== 'string' || !provider.trim()) {
+      throw InferenceError.configError(
+        `Provider identifier is required. Supported providers are: ${SUPPORTED_PROVIDERS.join(', ')}.`
+      );
+    }
+
+    const normalized = provider.toLowerCase().trim();
+
+    if (!SUPPORTED_PROVIDERS.includes(normalized)) {
+      throw InferenceError.configError(
+        `Unsupported AI provider '${provider}'. Supported providers are: ${SUPPORTED_PROVIDERS.join(', ')}.`,
+        normalized
+      );
+    }
+
+    const adapter = this.adapters.get(normalized);
+    if (!adapter) {
+      throw InferenceError.configError(
+        `No adapter registered for supported provider '${normalized}'.`,
+        normalized
+      );
+    }
+
+    return adapter;
+  }
+}
+
+// Default singleton registry instance
+export const defaultRegistry = new AdapterRegistry();
+
+export default defaultRegistry;
+
+===============================================================================
+FILE: server/src/services/adapters/MistralAdapter.js
+===============================================================================
+import { BaseAdapter } from './BaseAdapter.js';
+import { InferenceError } from './InferenceError.js';
+
+const MISTRAL_API_URL = 'https://api.mistral.ai/v1/chat/completions';
+
+/**
+ * Adapter for Mistral AI chat completions.
+ * Uses native fetch with Bearer token authentication and guarded request lifecycle.
+ */
+export class MistralAdapter extends BaseAdapter {
+  constructor(config = {}) {
+    super('mistral', config);
+  }
+
+  async generateCompletion(request, options) {
+    const {
+      apiKey,
+      resolvedModel,
+      combinedSystemInstruction,
+      chatMessages,
+      temperature,
+      maxTokens,
+      timeoutMs,
+      providerOptions
+    } = this.normalizeRequest(request, options);
+
+    // Format messages: prepend combined system instruction if present
+    const formattedMessages = [];
+    if (combinedSystemInstruction) {
+      formattedMessages.push({
+        role: 'system',
+        content: combinedSystemInstruction
+      });
+    }
+    formattedMessages.push(...chatMessages);
+
+    const payload = {
+      model: resolvedModel,
+      messages: formattedMessages
+    };
+
+    if (temperature !== undefined) {
+      payload.temperature = temperature;
+    }
+    if (maxTokens !== undefined) {
+      payload.max_tokens = maxTokens;
+    }
+    if (providerOptions.safe_prompt !== undefined) {
+      payload.safe_prompt = providerOptions.safe_prompt;
+    }
+    if (providerOptions.random_seed !== undefined) {
+      payload.random_seed = providerOptions.random_seed;
+    }
+
+    const data = await this.executeHttpRequest(
+      MISTRAL_API_URL,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${apiKey}`
+        },
+        body: JSON.stringify(payload)
+      },
+      timeoutMs,
+      apiKey
+    );
+
+    // Structural validation of provider response
+    if (!data || typeof data !== 'object') {
+      throw InferenceError.malformedResponse(this.provider, apiKey);
+    }
+    if (!Array.isArray(data.choices) || data.choices.length === 0) {
+      throw InferenceError.malformedResponse(this.provider, apiKey);
+    }
+
+    const choice = data.choices[0];
+    if (!choice || typeof choice !== 'object') {
+      throw InferenceError.malformedResponse(this.provider, apiKey);
+    }
+
+    const rawText = choice.message?.content;
+    const validatedText = this.validateGeneratedText(rawText, apiKey);
+
+    return this.buildNormalizedResponse({
+      model: data.model || resolvedModel,
+      text: validatedText,
+      finishReason: choice.finish_reason,
+      usage: {
+        promptTokens: data.usage?.prompt_tokens,
+        completionTokens: data.usage?.completion_tokens,
+        totalTokens: data.usage?.total_tokens
+      },
+      safeMetadata: {
+        id: data.id || undefined
+      }
+    });
+  }
+}
+
+export default MistralAdapter;
+
+===============================================================================
+FILE: server/src/services/adapters/OpenAIAdapter.js
+===============================================================================
+import { BaseAdapter } from './BaseAdapter.js';
+import { InferenceError } from './InferenceError.js';
+
+const OPENAI_API_URL = 'https://api.openai.com/v1/chat/completions';
+
+/**
+ * Adapter for OpenAI chat completions.
+ * Uses native fetch with Bearer token authentication and guarded request lifecycle.
+ */
+export class OpenAIAdapter extends BaseAdapter {
+  constructor(config = {}) {
+    super('openai', config);
+  }
+
+  async generateCompletion(request, options) {
+    const {
+      apiKey,
+      resolvedModel,
+      combinedSystemInstruction,
+      chatMessages,
+      temperature,
+      maxTokens,
+      timeoutMs,
+      providerOptions
+    } = this.normalizeRequest(request, options);
+
+    // Format messages: prepend system instruction if present
+    const formattedMessages = [];
+    if (combinedSystemInstruction) {
+      formattedMessages.push({
+        role: 'system',
+        content: combinedSystemInstruction
+      });
+    }
+    formattedMessages.push(...chatMessages);
+
+    const payload = {
+      model: resolvedModel,
+      messages: formattedMessages
+    };
+
+    if (temperature !== undefined) {
+      payload.temperature = temperature;
+    }
+    if (maxTokens !== undefined) {
+      payload.max_tokens = maxTokens;
+    }
+    if (providerOptions.user !== undefined) {
+      payload.user = providerOptions.user;
+    }
+    if (providerOptions.seed !== undefined) {
+      payload.seed = providerOptions.seed;
+    }
+
+    const data = await this.executeHttpRequest(
+      OPENAI_API_URL,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${apiKey}`
+        },
+        body: JSON.stringify(payload)
+      },
+      timeoutMs,
+      apiKey
+    );
+
+    // Structural validation of provider response
+    if (!data || typeof data !== 'object') {
+      throw InferenceError.malformedResponse(this.provider, apiKey);
+    }
+    if (!Array.isArray(data.choices) || data.choices.length === 0) {
+      throw InferenceError.malformedResponse(this.provider, apiKey);
+    }
+
+    const choice = data.choices[0];
+    if (!choice || typeof choice !== 'object') {
+      throw InferenceError.malformedResponse(this.provider, apiKey);
+    }
+
+    const rawText = choice.message?.content;
+    const validatedText = this.validateGeneratedText(rawText, apiKey);
+
+    return this.buildNormalizedResponse({
+      model: data.model || resolvedModel,
+      text: validatedText,
+      finishReason: choice.finish_reason,
+      usage: {
+        promptTokens: data.usage?.prompt_tokens,
+        completionTokens: data.usage?.completion_tokens,
+        totalTokens: data.usage?.total_tokens
+      },
+      safeMetadata: {
+        id: data.id || undefined
+      }
+    });
+  }
+}
+
+export default OpenAIAdapter;
+
+===============================================================================
+FILE: server/src/services/adapters/AnthropicAdapter.js
+===============================================================================
+import { BaseAdapter } from './BaseAdapter.js';
+import { InferenceError } from './InferenceError.js';
+
+const ANTHROPIC_API_URL = 'https://api.anthropic.com/v1/messages';
+const ANTHROPIC_VERSION = '2023-06-01';
+const DEFAULT_ANTHROPIC_MAX_TOKENS = 4096;
+
+/**
+ * Adapter for Anthropic Claude messages API.
+ * Translates system instructions to top-level system parameter.
+ * Preserves and deterministically joins all multi-block text parts (P32-05).
+ */
+export class AnthropicAdapter extends BaseAdapter {
+  constructor(config = {}) {
+    super('anthropic', config);
+    this.defaultMaxTokens = config.defaultMaxTokens || DEFAULT_ANTHROPIC_MAX_TOKENS;
+  }
+
+  async generateCompletion(request, options) {
+    const {
+      apiKey,
+      resolvedModel,
+      combinedSystemInstruction,
+      chatMessages,
+      temperature,
+      maxTokens,
+      timeoutMs,
+      providerOptions
+    } = this.normalizeRequest(request, options);
+
+    // Anthropic requires max_tokens on every messages request
+    const effectiveMaxTokens = maxTokens !== undefined ? maxTokens : this.defaultMaxTokens;
+
+    const payload = {
+      model: resolvedModel,
+      messages: chatMessages,
+      max_tokens: effectiveMaxTokens
+    };
+
+    if (combinedSystemInstruction) {
+      payload.system = combinedSystemInstruction;
+    }
+
+    if (temperature !== undefined) {
+      payload.temperature = temperature;
+    }
+
+    if (providerOptions.top_k !== undefined) {
+      payload.top_k = providerOptions.top_k;
+    }
+
+    const data = await this.executeHttpRequest(
+      ANTHROPIC_API_URL,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': ANTHROPIC_VERSION
+        },
+        body: JSON.stringify(payload)
+      },
+      timeoutMs,
+      apiKey
+    );
+
+    // Structural validation of provider response
+    if (!data || typeof data !== 'object') {
+      throw InferenceError.malformedResponse(this.provider, apiKey);
+    }
+    if (!Array.isArray(data.content) || data.content.length === 0) {
+      throw InferenceError.malformedResponse(this.provider, apiKey);
+    }
+
+    // P32-05: Collect all valid text blocks in their original chronological order
+    const textBlocks = data.content
+      .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
+      .map((block) => block.text);
+
+    if (textBlocks.length === 0) {
+      throw InferenceError.malformedResponse(this.provider, apiKey);
+    }
+
+    const combinedText = textBlocks.join('');
+    const validatedText = this.validateGeneratedText(combinedText, apiKey);
+
+    const inputTokens = data.usage?.input_tokens;
+    const outputTokens = data.usage?.output_tokens;
+    const totalTokens = typeof inputTokens === 'number' && typeof outputTokens === 'number'
+      ? inputTokens + outputTokens
+      : undefined;
+
+    return this.buildNormalizedResponse({
+      model: data.model || resolvedModel,
+      text: validatedText,
+      finishReason: data.stop_reason,
+      usage: {
+        promptTokens: inputTokens,
+        completionTokens: outputTokens,
+        totalTokens
+      },
+      safeMetadata: {
+        id: data.id || undefined
+      }
+    });
+  }
+}
+
+export default AnthropicAdapter;
+
+===============================================================================
+FILE: server/src/services/adapters/GeminiAdapter.js
+===============================================================================
+import { BaseAdapter } from './BaseAdapter.js';
+import { InferenceError } from './InferenceError.js';
+
+const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
+
+export const GEMINI_BLOCKED_FINISH_REASONS = [
+  'SAFETY',
+  'RECITATION',
+  'BLOCKLIST',
+  'PROHIBITED_CONTENT',
+  'SPII'
+];
+
+/**
+ * Adapter for Google Gemini generateContent API.
+ * Header-only authentication (never URL params).
+ * Supports safety filter classification (P32-04, P32-R03) and multi-part text preservation (P32-05).
+ */
+export class GeminiAdapter extends BaseAdapter {
+  constructor(config = {}) {
+    super('gemini', config);
+  }
+
+  async generateCompletion(request, options) {
+    const {
+      apiKey,
+      resolvedModel,
+      combinedSystemInstruction,
+      chatMessages,
+      temperature,
+      maxTokens,
+      timeoutMs,
+      providerOptions
+    } = this.normalizeRequest(request, options);
+
+    // Map chat messages to Gemini's { role: 'user'|'model', parts: [{ text }] } format
+    const contents = chatMessages.map((msg) => ({
+      role: msg.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: msg.content }]
+    }));
+
+    const payload = {
+      contents
+    };
+
+    if (combinedSystemInstruction) {
+      payload.systemInstruction = {
+        parts: [{ text: combinedSystemInstruction }]
+      };
+    }
+
+    const generationConfig = {};
+    if (temperature !== undefined) {
+      generationConfig.temperature = temperature;
+    }
+    if (maxTokens !== undefined) {
+      generationConfig.maxOutputTokens = maxTokens;
+    }
+    if (providerOptions.topK !== undefined) {
+      generationConfig.topK = providerOptions.topK;
+    }
+    if (Object.keys(generationConfig).length > 0) {
+      payload.generationConfig = generationConfig;
+    }
+
+    // Header-only authentication: URL NEVER contains ?key=
+    const endpointUrl = `${GEMINI_BASE_URL}/${encodeURIComponent(resolvedModel)}:generateContent`;
+
+    const data = await this.executeHttpRequest(
+      endpointUrl,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey
+        },
+        body: JSON.stringify(payload)
+      },
+      timeoutMs,
+      apiKey
+    );
+
+    // Structural validation of provider response
+    if (!data || typeof data !== 'object') {
+      throw InferenceError.malformedResponse(this.provider, apiKey);
+    }
+
+    // P32-04 & P32-R03: Distinguish valid prompt safety filter block
+    if (data.promptFeedback?.blockReason) {
+      throw InferenceError.contentFilter(this.provider, data.promptFeedback.blockReason, apiKey);
+    }
+
+    // Empty candidates array without block reason -> malformed response
+    if (!Array.isArray(data.candidates) || data.candidates.length === 0) {
+      throw InferenceError.malformedResponse(this.provider, apiKey);
+    }
+
+    const candidate = data.candidates[0];
+    if (!candidate || typeof candidate !== 'object') {
+      throw InferenceError.malformedResponse(this.provider, apiKey);
+    }
+
+    // P32-04 & P32-R03: Candidate-level safety filter block
+    if (candidate.finishReason && GEMINI_BLOCKED_FINISH_REASONS.includes(candidate.finishReason.toUpperCase())) {
+      throw InferenceError.contentFilter(this.provider, candidate.finishReason.toUpperCase(), apiKey);
+    }
+
+    const parts = candidate.content?.parts;
+    if (!Array.isArray(parts) || parts.length === 0) {
+      throw InferenceError.malformedResponse(this.provider, apiKey);
+    }
+
+    // P32-05: Collect all valid text parts in their original chronological order
+    const textParts = parts
+      .filter((p) => p && typeof p.text === 'string')
+      .map((p) => p.text);
+
+    if (textParts.length === 0) {
+      throw InferenceError.malformedResponse(this.provider, apiKey);
+    }
+
+    const combinedText = textParts.join('');
+    const validatedText = this.validateGeneratedText(combinedText, apiKey);
+
+    return this.buildNormalizedResponse({
+      model: resolvedModel,
+      text: validatedText,
+      finishReason: candidate.finishReason,
+      usage: {
+        promptTokens: data.usageMetadata?.promptTokenCount,
+        completionTokens: data.usageMetadata?.candidatesTokenCount,
+        totalTokens: data.usageMetadata?.totalTokenCount
+      },
+      safeMetadata: {
+        model: resolvedModel
+      }
+    });
+  }
+}
+
+export default GeminiAdapter;
+
+===============================================================================
+FILE: server/src/services/adapters/index.js
+===============================================================================
+export {
+  InferenceError,
+  INFERENCE_ERROR_CODES,
+  STANDARD_PUBLIC_MESSAGES,
+  ALLOWED_CONTENT_FILTER_REASONS,
+  sanitizeDiagnostics
+} from './InferenceError.js';
+export {
+  BaseAdapter,
+  normalizeFinishReason,
+  SUPPORTED_PROVIDER_OPTIONS,
+  SECURITY_SENSITIVE_KEYS
+} from './BaseAdapter.js';
+export { MistralAdapter } from './MistralAdapter.js';
+export { OpenAIAdapter } from './OpenAIAdapter.js';
+export { AnthropicAdapter } from './AnthropicAdapter.js';
+export { GeminiAdapter, GEMINI_BLOCKED_FINISH_REASONS } from './GeminiAdapter.js';
+export { AdapterRegistry, defaultRegistry } from './AdapterRegistry.js';
+
+import defaultRegistry from './AdapterRegistry.js';
+export default defaultRegistry;
+
+===============================================================================
+FILE: server/src/services/providerValidation.js
+===============================================================================
+const VALIDATION_TIMEOUT_MS = 6000;
+
+/**
+ * Sanitizes an error message by stripping potential key fragments, headers, or query parameters.
+ */
+export function sanitizeMessage(msg, rawKey) {
+  if (!msg || typeof msg !== 'string') return 'Unknown upstream error';
+  let clean = msg;
+  if (rawKey && rawKey.length > 5) {
+    clean = clean.replaceAll(rawKey.trim(), '[REDACTED_API_KEY]');
+  }
+  clean = clean.replace(/bearer\s+[a-zA-Z0-9_\-\.]+/gi, 'Bearer [REDACTED]');
+  clean = clean.replace(/x-goog-api-key:\s*[^\s,]+/gi, 'x-goog-api-key: [REDACTED]');
+  clean = clean.replace(/x-api-key:\s*[^\s,]+/gi, 'x-api-key: [REDACTED]');
+  clean = clean.replace(/key=[a-zA-Z0-9_\-\.]+/gi, 'key=[REDACTED]');
+  return clean;
+}
+
+/**
+ * Helper to check if an upstream error message indicates credential expiration.
+ */
+function isExpiredError(message) {
+  if (!message || typeof message !== 'string') return false;
+  return /expired|token_expired|key_expired/i.test(message);
+}
+
+/**
+ * Validates a Mistral API key against the official models metadata endpoint.
+ * Zero-cost metadata query (does not consume prompt/completion tokens).
+ */
+async function validateMistral(apiKey) {
+  try {
+    const res = await fetch('https://api.mistral.ai/v1/models', {
+      method: 'GET',
+      headers: {
+        'Authorization': `Bearer ${apiKey.trim()}`
+      },
+      signal: AbortSignal.timeout(VALIDATION_TIMEOUT_MS)
+    });
+
+    if (res.status === 200) {
+      const data = await res.json().catch(() => ({}));
+      return {
+        valid: true,
+        status: 'verified',
+        code: 'VALID',
+        message: 'Mistral API key verified successfully.',
+        modelCount: Array.isArray(data?.data) ? data.data.length : undefined
+      };
+    }
+
+    if (res.status === 401) {
+      const errData = await res.json().catch(() => ({}));
+      const reason = errData?.message || '';
+      const expired = isExpiredError(reason);
+      return {
+        valid: false,
+        status: expired ? 'expired' : 'invalid',
+        code: expired ? 'KEY_EXPIRED' : 'INVALID_KEY',
+        message: expired
+          ? 'Mistral API key has expired. Please refresh your credentials.'
+          : 'Invalid Mistral API key. Please check your credentials.'
+      };
+    }
+
+    if (res.status === 403) {
+      return {
+        valid: false,
+        status: 'invalid',
+        code: 'PERMISSION_DENIED',
+        message: 'Access forbidden. Key lacks permissions or account is restricted.'
+      };
+    }
+
+    if (res.status === 429) {
+      return {
+        valid: false,
+        status: 'rate_limited',
+        code: 'RATE_LIMITED',
+        message: 'Mistral rate limit exceeded. Key is currently throttled.'
+      };
+    }
+
+    return {
+      valid: false,
+      status: 'unverified',
+      code: 'SERVICE_UNAVAILABLE',
+      message: `Mistral API responded with status ${res.status}.`
+    };
+  } catch (err) {
+    if (err.name === 'TimeoutError' || err.name === 'AbortError') {
+      return {
+        valid: false,
+        status: 'unverified',
+        code: 'TIMEOUT',
+        message: 'Connection timed out while contacting Mistral API.'
+      };
+    }
+    return {
+      valid: false,
+      status: 'unverified',
+      code: 'NETWORK_ERROR',
+      message: sanitizeMessage(err.message, apiKey)
+    };
+  }
+}
+
+/**
+ * Validates a Google Gemini API key against Google Generative Language models endpoint.
+ * Zero-cost metadata query.
+ * USES x-goog-api-key HEADER: API key is NEVER placed in URL parameters.
+ */
+async function validateGemini(apiKey) {
+  try {
+    const url = 'https://generativelanguage.googleapis.com/v1beta/models';
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey.trim()
+      },
+      signal: AbortSignal.timeout(VALIDATION_TIMEOUT_MS)
+    });
+
+    if (res.status === 200) {
+      const data = await res.json().catch(() => ({}));
+      return {
+        valid: true,
+        status: 'verified',
+        code: 'VALID',
+        message: 'Google Gemini API key verified successfully.',
+        modelCount: Array.isArray(data?.models) ? data.models.length : undefined
+      };
+    }
+
+    if (res.status === 400 || res.status === 401 || res.status === 403) {
+      const errData = await res.json().catch(() => ({}));
+      const reason = errData?.error?.message || 'Invalid API key';
+      const expired = isExpiredError(reason);
+      return {
+        valid: false,
+        status: expired ? 'expired' : 'invalid',
+        code: expired ? 'KEY_EXPIRED' : 'INVALID_KEY',
+        message: sanitizeMessage(`Google Gemini verification failed: ${reason}`, apiKey)
+      };
+    }
+
+    if (res.status === 429) {
+      return {
+        valid: false,
+        status: 'rate_limited',
+        code: 'RATE_LIMITED',
+        message: 'Google Gemini quota or rate limit exceeded.'
+      };
+    }
+
+    return {
+      valid: false,
+      status: 'unverified',
+      code: 'SERVICE_UNAVAILABLE',
+      message: `Google Gemini API responded with status ${res.status}.`
+    };
+  } catch (err) {
+    if (err.name === 'TimeoutError' || err.name === 'AbortError') {
+      return {
+        valid: false,
+        status: 'unverified',
+        code: 'TIMEOUT',
+        message: 'Connection timed out while contacting Google Gemini API.'
+      };
+    }
+    return {
+      valid: false,
+      status: 'unverified',
+      code: 'NETWORK_ERROR',
+      message: sanitizeMessage(err.message, apiKey)
+    };
+  }
+}
+
+/**
+ * Validates an OpenAI API key against the official models metadata endpoint.
+ * Zero-cost metadata query (does not consume inference tokens).
+ */
+async function validateOpenAI(apiKey) {
+  try {
+    const res = await fetch('https://api.openai.com/v1/models', {
+      method: 'GET',
+      headers: {
+        'Authorization': `Bearer ${apiKey.trim()}`
+      },
+      signal: AbortSignal.timeout(VALIDATION_TIMEOUT_MS)
+    });
+
+    if (res.status === 200) {
+      const data = await res.json().catch(() => ({}));
+      return {
+        valid: true,
+        status: 'verified',
+        code: 'VALID',
+        message: 'OpenAI API key verified successfully.',
+        modelCount: Array.isArray(data?.data) ? data.data.length : undefined
+      };
+    }
+
+    if (res.status === 401) {
+      const errData = await res.json().catch(() => ({}));
+      const reason = errData?.error?.message || '';
+      const expired = isExpiredError(reason);
+      return {
+        valid: false,
+        status: expired ? 'expired' : 'invalid',
+        code: expired ? 'KEY_EXPIRED' : 'INVALID_KEY',
+        message: expired
+          ? 'OpenAI API key has expired. Please check your account.'
+          : 'Invalid OpenAI API key. Please check your credentials.'
+      };
+    }
+
+    if (res.status === 429) {
+      return {
+        valid: false,
+        status: 'rate_limited',
+        code: 'RATE_LIMITED',
+        message: 'OpenAI rate limit or usage quota exceeded.'
+      };
+    }
+
+    return {
+      valid: false,
+      status: 'unverified',
+      code: 'SERVICE_UNAVAILABLE',
+      message: `OpenAI API responded with status ${res.status}.`
+    };
+  } catch (err) {
+    if (err.name === 'TimeoutError' || err.name === 'AbortError') {
+      return {
+        valid: false,
+        status: 'unverified',
+        code: 'TIMEOUT',
+        message: 'Connection timed out while contacting OpenAI API.'
+      };
+    }
+    return {
+      valid: false,
+      status: 'unverified',
+      code: 'NETWORK_ERROR',
+      message: sanitizeMessage(err.message, apiKey)
+    };
+  }
+}
+
+/**
+ * Validates an Anthropic API key against the official models metadata endpoint.
+ * Zero-cost metadata query (does not consume messages inference tokens).
+ */
+async function validateAnthropic(apiKey) {
+  try {
+    const res = await fetch('https://api.anthropic.com/v1/models', {
+      method: 'GET',
+      headers: {
+        'x-api-key': apiKey.trim(),
+        'anthropic-version': '2023-06-01'
+      },
+      signal: AbortSignal.timeout(VALIDATION_TIMEOUT_MS)
+    });
+
+    if (res.status === 200) {
+      const data = await res.json().catch(() => ({}));
+      return {
+        valid: true,
+        status: 'verified',
+        code: 'VALID',
+        message: 'Anthropic Claude API key verified successfully.',
+        modelCount: Array.isArray(data?.data) ? data.data.length : undefined
+      };
+    }
+
+    if (res.status === 401) {
+      const errData = await res.json().catch(() => ({}));
+      const reason = errData?.error?.message || '';
+      const expired = isExpiredError(reason);
+      return {
+        valid: false,
+        status: expired ? 'expired' : 'invalid',
+        code: expired ? 'KEY_EXPIRED' : 'INVALID_KEY',
+        message: expired
+          ? 'Anthropic API key has expired. Please refresh your credentials.'
+          : 'Invalid Anthropic API key. Authentication failed.'
+      };
+    }
+
+    if (res.status === 403) {
+      return {
+        valid: false,
+        status: 'invalid',
+        code: 'PERMISSION_DENIED',
+        message: 'Anthropic access forbidden. Key lacks permissions.'
+      };
+    }
+
+    if (res.status === 429) {
+      return {
+        valid: false,
+        status: 'rate_limited',
+        code: 'RATE_LIMITED',
+        message: 'Anthropic rate limit exceeded.'
+      };
+    }
+
+    return {
+      valid: false,
+      status: 'unverified',
+      code: 'SERVICE_UNAVAILABLE',
+      message: `Anthropic API responded with status ${res.status}.`
+    };
+  } catch (err) {
+    if (err.name === 'TimeoutError' || err.name === 'AbortError') {
+      return {
+        valid: false,
+        status: 'unverified',
+        code: 'TIMEOUT',
+        message: 'Connection timed out while contacting Anthropic API.'
+      };
+    }
+    return {
+      valid: false,
+      status: 'unverified',
+      code: 'NETWORK_ERROR',
+      message: sanitizeMessage(err.message, apiKey)
+    };
+  }
+}
+
+/**
+ * Universal dispatcher to validate an API key for any supported provider.
+ */
+export async function validateProviderKey(provider, apiKey) {
+  if (!apiKey || typeof apiKey !== 'string' || apiKey.trim().length < 8) {
+    return {
+      valid: false,
+      status: 'invalid',
+      code: 'MALFORMED_KEY',
+      message: 'API key is too short or malformed.'
+    };
+  }
+
+  const normalizedProvider = (provider || '').toLowerCase().trim();
+
+  let result;
+  switch (normalizedProvider) {
+    case 'mistral':
+      result = await validateMistral(apiKey);
+      break;
+    case 'gemini':
+      result = await validateGemini(apiKey);
+      break;
+    case 'openai':
+      result = await validateOpenAI(apiKey);
+      break;
+    case 'anthropic':
+      result = await validateAnthropic(apiKey);
+      break;
+    default:
+      return {
+        valid: false,
+        status: 'invalid',
+        code: 'UNSUPPORTED_PROVIDER',
+        message: `Provider '${provider}' is not supported. Supported: mistral, gemini, openai, anthropic.`
+      };
+  }
+
+  return {
+    ...result,
+    testedAt: new Date()
+  };
+}
+
+export default validateProviderKey;
+
+===============================================================================
+FILE: server/src/middleware/errorHandler.js
+===============================================================================
+/**
+ * Global Express error handling middleware.
+ * Ensures consistent JSON responses and prevents credential or stack trace leakage.
+ */
+export function errorHandler(err, req, res, next) {
+  let status = err.status || err.statusCode || 500;
+  let code = err.code || (status === 404 ? 'NOT_FOUND' : status === 400 ? 'BAD_REQUEST' : 'INTERNAL_SERVER_ERROR');
+
+  if (err.code === 'CRYPTO_INPUT_INVALID') {
+    status = 400;
+    code = 'CRYPTO_INPUT_INVALID';
+  } else if (err.code === 'DEK_UNWRAP_FAILED' || err.code === 'PAYLOAD_DECRYPT_FAILED') {
+    status = 500;
+  }
+
+  // Sanitize message: never expose raw bearer tokens, api keys, or sensitive fragments
+  let message = err.message || 'An unexpected error occurred';
+  if (typeof message === 'string') {
+    message = message.replace(/Bearer\s+[A-Za-z0-9_\-\.]+/gi, 'Bearer [REDACTED]');
+    message = message.replace(/x-goog-api-key:\s*[^\s,]+/gi, 'x-goog-api-key: [REDACTED]');
+    message = message.replace(/x-api-key:\s*[^\s,]+/gi, 'x-api-key: [REDACTED]');
+    message = message.replace(/key=[a-zA-Z0-9_\-\.]+/gi, 'key=[REDACTED]');
+  }
+
+  res.status(status).json({
+    error: {
+      code,
+      message
+    }
+  });
+}
+
+export default errorHandler;
+
+===============================================================================
+FILE: server/test/adapters.test.js
+===============================================================================
+import assert from 'node:assert/strict';
+import {
+  InferenceError,
+  INFERENCE_ERROR_CODES,
+  STANDARD_PUBLIC_MESSAGES,
+  ALLOWED_CONTENT_FILTER_REASONS,
+  sanitizeDiagnostics,
+  BaseAdapter,
+  normalizeFinishReason,
+  SUPPORTED_PROVIDER_OPTIONS,
+  SECURITY_SENSITIVE_KEYS,
+  MistralAdapter,
+  OpenAIAdapter,
+  AnthropicAdapter,
+  GeminiAdapter,
+  GEMINI_BLOCKED_FINISH_REASONS,
+  AdapterRegistry,
+  defaultRegistry
+} from '../src/services/adapters/index.js';
+
+let passedTests = 0;
+let failedTests = 0;
+
+function runTest(name, fn) {
+  try {
+    fn();
+    console.log(`[PASS] ${name}`);
+    passedTests++;
+  } catch (err) {
+    console.error(`[FAIL] ${name}`);
+    console.error(err);
+    failedTests++;
+  }
+}
+
+async function runAsyncTest(name, fn) {
+  try {
+    await fn();
+    console.log(`[PASS] ${name}`);
+    passedTests++;
+  } catch (err) {
+    console.error(`[FAIL] ${name}`);
+    console.error(err);
+    failedTests++;
+  }
+}
+
+const originalFetch = globalThis.fetch;
+
+console.log('======================================================================');
+console.log('PHASE 3.2: UNIVERSAL MULTI-PROVIDER INFERENCE ADAPTERS TEST SUITE');
+console.log('======================================================================');
+
+// -------------------------------------------------------------------
+// 1. P32-01: Safe Provider Error Handling & Strict Redaction
+// -------------------------------------------------------------------
+runTest('1.1. Public Serialization & Multi-Layer Zero Credential Leakage', () => {
+  const injectedKey = 'sk-injected-live-key-1234567890abcdef';
+  const thirdPartyToken = 'sk-another-secret-token-abcdef123456789';
+  const promptSensitive = 'Confidential patient SSN 000-11-2222 medical history';
+  const rawHtml = '<html><body>502 Bad Gateway from cloudflare proxy</body></html>';
+
+  // Synthetic provider error containing multiple dangerous strings
+  const syntheticUpstream = `Failed processing prompt "${promptSensitive}" with ${injectedKey} and Bearer ${thirdPartyToken}. Server response: ${rawHtml}`;
+
+  const err = InferenceError.fromHttpStatus('openai', 400, syntheticUpstream, injectedKey);
+
+  assert.equal(err.code, INFERENCE_ERROR_CODES.INVALID_REQUEST);
+  assert.equal(err.status, 400);
+  assert.equal(err.provider, 'openai');
+
+  // Verify PUBLIC message is safe, fixed, and provider-neutral
+  assert.equal(err.message, STANDARD_PUBLIC_MESSAGES.INVALID_REQUEST);
+  assert.ok(!err.message.includes(injectedKey));
+  assert.ok(!err.message.includes(thirdPartyToken));
+  assert.ok(!err.message.includes(promptSensitive));
+  assert.ok(!err.message.includes('502 Bad Gateway'));
+
+  // Verify toJSON() serializes ONLY public fields
+  const json = err.toJSON();
+  assert.deepEqual(Object.keys(json).sort(), ['code', 'message', 'name', 'provider', 'status'].sort());
+  const jsonStr = JSON.stringify(json);
+  assert.ok(!jsonStr.includes(injectedKey));
+  assert.ok(!jsonStr.includes(thirdPartyToken));
+  assert.ok(!jsonStr.includes(promptSensitive));
+  assert.ok(!jsonStr.includes('<html'));
+});
+
+runTest('1.2. Missing Credentials Immediate Rejection', () => {
+  const adapter = new MistralAdapter({ defaultModel: 'mistral-large-latest' });
+
+  assert.throws(
+    () => adapter.validateApiKey({}),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.MISSING_CREDENTIALS && err.status === 401
+  );
+
+  assert.throws(
+    () => adapter.validateApiKey({ apiKey: '   ' }),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.MISSING_CREDENTIALS
+  );
+});
+
+runTest('1.3. Model Configuration & Rejection of Unspecified Models', () => {
+  const adapterWithoutDefault = new OpenAIAdapter();
+
+  // Omitted model throws explicit CONFIG_ERROR (no silent guessing)
+  assert.throws(
+    () => adapterWithoutDefault.resolveModel({}),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR
+  );
+
+  // Explicit model succeeds
+  assert.equal(adapterWithoutDefault.resolveModel({ model: 'gpt-4o-custom' }), 'gpt-4o-custom');
+
+  // Configured default model succeeds when request model omitted
+  const adapterWithDefault = new OpenAIAdapter({ defaultModel: 'gpt-4o' });
+  assert.equal(adapterWithDefault.resolveModel({}), 'gpt-4o');
+  assert.equal(adapterWithDefault.resolveModel({ model: 'custom-model' }), 'custom-model');
+});
+
+runTest('1.4. Deterministic System Instruction Extraction & Message Order', () => {
+  const adapter = new BaseAdapter('test-provider', { defaultModel: 'test-model' });
+
+  const normalized = adapter.normalizeRequest(
+    {
+      systemInstruction: 'Top-level system rule.',
+      messages: [
+        { role: 'system', content: 'In-message rule 1.' },
+        { role: 'user', content: 'Hello!' },
+        { role: 'system', content: 'In-message rule 2.' },
+        { role: 'assistant', content: 'Hi there!' },
+        { role: 'user', content: 'How are you?' }
+      ],
+      temperature: 0.7,
+      maxTokens: 500
+    },
+    { apiKey: 'test-api-key' }
+  );
+
+  assert.equal(
+    normalized.combinedSystemInstruction,
+    'Top-level system rule.\n\nIn-message rule 1.\n\nIn-message rule 2.'
+  );
+  assert.equal(normalized.chatMessages.length, 3);
+  assert.equal(normalized.chatMessages[0].role, 'user');
+  assert.equal(normalized.chatMessages[0].content, 'Hello!');
+  assert.equal(normalized.chatMessages[1].role, 'assistant');
+  assert.equal(normalized.chatMessages[2].role, 'user');
+  assert.equal(normalized.temperature, 0.7);
+  assert.equal(normalized.maxTokens, 500);
+});
+
+// -------------------------------------------------------------------
+// 2. P32-02: Rejection of Unsupported Generation Parameters
+// -------------------------------------------------------------------
+runTest('2.1. Supported Common Request Fields Validation', () => {
+  const adapter = new MistralAdapter({ defaultModel: 'mistral-large-latest' });
+
+  // Valid request containing all supported fields
+  const valid = adapter.normalizeRequest(
+    {
+      messages: [{ role: 'user', content: 'Hi' }],
+      model: 'mistral-large-latest',
+      systemInstruction: 'Act as helpful agent',
+      temperature: 0.5,
+      maxTokens: 1000,
+      timeoutMs: 30000,
+      providerOptions: { mistral: { safe_prompt: true, random_seed: 100 } }
+    },
+    { apiKey: 'valid-key' }
+  );
+
+  assert.equal(valid.temperature, 0.5);
+  assert.equal(valid.maxTokens, 1000);
+  assert.equal(valid.timeoutMs, 30000);
+  assert.deepEqual(valid.providerOptions, { safe_prompt: true, random_seed: 100 });
+});
+
+runTest('2.2. Rejection of Unsupported Generation Parameters (topP, frequencyPenalty, etc.)', () => {
+  const adapter = new BaseAdapter('test-provider', { defaultModel: 'test-model' });
+
+  // topP is unsupported in common contract
+  assert.throws(
+    () => adapter.normalizeRequest(
+      { messages: [{ role: 'user', content: 'Hi' }], topP: 0.9 },
+      { apiKey: 'valid-key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR && err.message.includes('topP')
+  );
+
+  // frequencyPenalty is unsupported
+  assert.throws(
+    () => adapter.normalizeRequest(
+      { messages: [{ role: 'user', content: 'Hi' }], frequencyPenalty: 0.5 },
+      { apiKey: 'valid-key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR && err.message.includes('frequencyPenalty')
+  );
+
+  // Arbitrary unknown parameters rejected
+  assert.throws(
+    () => adapter.normalizeRequest(
+      { messages: [{ role: 'user', content: 'Hi' }], stream: true },
+      { apiKey: 'valid-key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR && err.message.includes('stream')
+  );
+
+  // Non-object providerOptions rejected
+  assert.throws(
+    () => adapter.normalizeRequest(
+      { messages: [{ role: 'user', content: 'Hi' }], providerOptions: 'invalid' },
+      { apiKey: 'valid-key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR
+  );
+});
+
+// -------------------------------------------------------------------
+// 3. P32-03: Full Lifecycle Request Normalization
+// -------------------------------------------------------------------
+await runAsyncTest('3.1. Full Lifecycle: Timeout during fetch()', async () => {
+  globalThis.fetch = async () => {
+    const timeoutErr = new Error('The operation was aborted due to timeout');
+    timeoutErr.name = 'TimeoutError';
+    throw timeoutErr;
+  };
+
+  try {
+    const adapter = new OpenAIAdapter({ defaultModel: 'gpt-4o' });
+    await assert.rejects(
+      () => adapter.generateCompletion(
+        { messages: [{ role: 'user', content: 'Slow request' }] },
+        { apiKey: 'key' }
+      ),
+      (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.TIMEOUT && err.status === 504
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+await runAsyncTest('3.2. Full Lifecycle: Timeout / Abort during response.text()', async () => {
+  globalThis.fetch = async () => {
+    return {
+      ok: true,
+      status: 200,
+      text: async () => {
+        const timeoutErr = new Error('The operation was aborted due to timeout');
+        timeoutErr.name = 'TimeoutError';
+        throw timeoutErr;
+      }
+    };
+  };
+
+  try {
+    const adapter = new MistralAdapter({ defaultModel: 'mistral-large-latest' });
+    await assert.rejects(
+      () => adapter.generateCompletion(
+        { messages: [{ role: 'user', content: 'Stalled body reading' }] },
+        { apiKey: 'key' }
+      ),
+      (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.TIMEOUT && err.status === 504
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+await runAsyncTest('3.3. Full Lifecycle: Network Failure during response.text()', async () => {
+  globalThis.fetch = async () => {
+    return {
+      ok: true,
+      status: 200,
+      text: async () => {
+        throw new TypeError('Socket closed prematurely');
+      }
+    };
+  };
+
+  try {
+    const adapter = new OpenAIAdapter({ defaultModel: 'gpt-4o' });
+    await assert.rejects(
+      () => adapter.generateCompletion(
+        { messages: [{ role: 'user', content: 'Connection reset' }] },
+        { apiKey: 'key' }
+      ),
+      (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.NETWORK_ERROR && err.status === 502
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+await runAsyncTest('3.4. Full Lifecycle: Malformed JSON with 200 OK', async () => {
+  globalThis.fetch = async () => new Response('{ invalid json', { status: 200 });
+
+  try {
+    const adapter = new OpenAIAdapter({ defaultModel: 'gpt-4o' });
+    await assert.rejects(
+      () => adapter.generateCompletion(
+        { messages: [{ role: 'user', content: 'Test' }] },
+        { apiKey: 'key' }
+      ),
+      (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.MALFORMED_RESPONSE && err.status === 502
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+await runAsyncTest('3.5. Full Lifecycle: Non-JSON HTML Error Page (502 Proxy)', async () => {
+  globalThis.fetch = async () => new Response('<html>502 Bad Gateway</html>', { status: 502 });
+
+  try {
+    const adapter = new MistralAdapter({ defaultModel: 'mistral-large-latest' });
+    await assert.rejects(
+      () => adapter.generateCompletion(
+        { messages: [{ role: 'user', content: 'Test' }] },
+        { apiKey: 'key' }
+      ),
+      (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.PROVIDER_UNAVAILABLE && err.status === 502 && !err.message.includes('<html')
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+// -------------------------------------------------------------------
+// 4. Mistral & OpenAI Normalization Tests
+// -------------------------------------------------------------------
+await runAsyncTest('4.1. Mistral Adapter: Success Normalization', async () => {
+  let capturedHeaders = null;
+  let capturedBody = null;
+
+  globalThis.fetch = async (url, options) => {
+    capturedHeaders = options.headers;
+    capturedBody = JSON.parse(options.body);
+    return new Response(
+      JSON.stringify({
+        id: 'cmpl-mistral-123',
+        model: 'mistral-large-latest',
+        choices: [
+          {
+            index: 0,
+            message: { role: 'assistant', content: 'Mistral response text.' },
+            finish_reason: 'stop'
+          }
+        ],
+        usage: {
+          prompt_tokens: 25,
+          completion_tokens: 15,
+          total_tokens: 40
+        }
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  try {
+    const adapter = new MistralAdapter({ defaultModel: 'mistral-large-latest' });
+    const result = await adapter.generateCompletion(
+      {
+        systemInstruction: 'Act as a statistical analyst.',
+        messages: [{ role: 'user', content: 'Analyze this sample.' }]
+      },
+      { apiKey: 'mistral-secret-key-12345' }
+    );
+
+    assert.equal(capturedHeaders['Authorization'], 'Bearer mistral-secret-key-12345');
+    assert.equal(capturedBody.messages[0].role, 'system');
+    assert.equal(capturedBody.messages[0].content, 'Act as a statistical analyst.');
+    assert.equal(capturedBody.messages[1].role, 'user');
+
+    assert.equal(result.provider, 'mistral');
+    assert.equal(result.model, 'mistral-large-latest');
+    assert.equal(result.text, 'Mistral response text.');
+    assert.equal(result.finishReason, 'stop');
+    assert.equal(result.usage.promptTokens, 25);
+    assert.equal(result.usage.completionTokens, 15);
+    assert.equal(result.usage.totalTokens, 40);
+    assert.equal(result.metadata.id, 'cmpl-mistral-123');
+    assert.equal(result.raw, undefined, 'Raw upstream body must not be attached');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+await runAsyncTest('4.2. OpenAI Adapter: Context Length Exceeded Mapping', async () => {
+  globalThis.fetch = async () => new Response(
+    JSON.stringify({ error: { message: 'Maximum context length exceeded for model gpt-4o' } }),
+    { status: 400 }
+  );
+
+  try {
+    const adapter = new OpenAIAdapter({ defaultModel: 'gpt-4o' });
+    await assert.rejects(
+      () => adapter.generateCompletion(
+        { messages: [{ role: 'user', content: 'Huge prompt' }] },
+        { apiKey: 'key' }
+      ),
+      (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONTEXT_LENGTH_EXCEEDED && err.status === 400
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+// -------------------------------------------------------------------
+// 5. P32-05: Multi-Block Text Preservation (Anthropic)
+// -------------------------------------------------------------------
+await runAsyncTest('5.1. Anthropic Adapter: Multiple Text Blocks & Non-Text Filtering', async () => {
+  let capturedHeaders = null;
+  let capturedBody = null;
+
+  globalThis.fetch = async (url, options) => {
+    capturedHeaders = options.headers;
+    capturedBody = JSON.parse(options.body);
+    return new Response(
+      JSON.stringify({
+        id: 'msg_anthropic_789',
+        model: 'claude-3-5-sonnet-20241022',
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'First part of Claude answer. ' },
+          { type: 'tool_use', id: 'call_1', name: 'calc', input: {} }, // Non-text block
+          { type: 'text', text: 'Second part of Claude answer.' }
+        ],
+        stop_reason: 'end_turn',
+        usage: {
+          input_tokens: 42,
+          output_tokens: 28
+        }
+      }),
+      { status: 200 }
+    );
+  };
+
+  try {
+    const adapter = new AnthropicAdapter({ defaultModel: 'claude-3-5-sonnet-20241022' });
+    const result = await adapter.generateCompletion(
+      {
+        systemInstruction: 'Primary system instructions.',
+        messages: [{ role: 'user', content: 'User question.' }],
+        maxTokens: 2048
+      },
+      { apiKey: 'anthropic-secret-key-999' }
+    );
+
+    assert.equal(capturedHeaders['x-api-key'], 'anthropic-secret-key-999');
+    assert.equal(capturedHeaders['anthropic-version'], '2023-06-01');
+
+    // Multi-block text joined in chronological order
+    assert.equal(result.text, 'First part of Claude answer. Second part of Claude answer.');
+    assert.equal(result.finishReason, 'stop');
+    assert.equal(result.usage.promptTokens, 42);
+    assert.equal(result.usage.completionTokens, 28);
+    assert.equal(result.usage.totalTokens, 70);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+await runAsyncTest('5.2. Anthropic Adapter: Rejection when No Text Blocks Exist', async () => {
+  globalThis.fetch = async () => new Response(
+    JSON.stringify({
+      id: 'msg_tool_only',
+      content: [{ type: 'tool_use', id: '1', name: 'call' }]
+    }),
+    { status: 200 }
+  );
+
+  try {
+    const adapter = new AnthropicAdapter({ defaultModel: 'claude-3-5-sonnet-20241022' });
+    await assert.rejects(
+      () => adapter.generateCompletion(
+        { messages: [{ role: 'user', content: 'Test' }] },
+        { apiKey: 'key' }
+      ),
+      (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.MALFORMED_RESPONSE
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+// -------------------------------------------------------------------
+// 6. P32-04 & P32-05: Google Gemini Safety & Multi-Part Tests
+// -------------------------------------------------------------------
+await runAsyncTest('6.1. Gemini Adapter: Header-Only Auth & Multi-Part Text Joining', async () => {
+  let capturedUrl = null;
+  let capturedHeaders = null;
+  let capturedBody = null;
+
+  globalThis.fetch = async (url, options) => {
+    capturedUrl = url;
+    capturedHeaders = options.headers;
+    capturedBody = JSON.parse(options.body);
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                { text: 'Part one of analysis. ' },
+                { functionCall: { name: 'compute' } }, // Non-text part
+                { text: 'Part two of analysis.' }
+              ],
+              role: 'model'
+            },
+            finishReason: 'STOP'
+          }
+        ],
+        usageMetadata: {
+          promptTokenCount: 18,
+          candidatesTokenCount: 12,
+          totalTokenCount: 30
+        }
+      }),
+      { status: 200 }
+    );
+  };
+
+  try {
+    const adapter = new GeminiAdapter({ defaultModel: 'gemini-1.5-pro' });
+    const result = await adapter.generateCompletion(
+      {
+        systemInstruction: 'Act as a finance specialist.',
+        messages: [{ role: 'user', content: 'What is EBITDA?' }]
+      },
+      { apiKey: 'gemini-secret-key-111' }
+    );
+
+    assert.equal(capturedHeaders['x-goog-api-key'], 'gemini-secret-key-111');
+    assert.ok(!capturedUrl.includes('key='), 'API key must NEVER be in URL query params');
+
+    // Multi-part text assembled
+    assert.equal(result.text, 'Part one of analysis. Part two of analysis.');
+    assert.equal(result.finishReason, 'stop');
+    assert.equal(result.usage.totalTokens, 30);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+await runAsyncTest('6.2. Gemini Adapter: Valid Prompt Safety Block (CONTENT_FILTER)', async () => {
+  globalThis.fetch = async () => new Response(
+    JSON.stringify({
+      candidates: [],
+      promptFeedback: { blockReason: 'SAFETY' }
+    }),
+    { status: 200 }
+  );
+
+  try {
+    const adapter = new GeminiAdapter({ defaultModel: 'gemini-1.5-pro' });
+    await assert.rejects(
+      () => adapter.generateCompletion(
+        { messages: [{ role: 'user', content: 'Dangerous query' }] },
+        { apiKey: 'key' }
+      ),
+      (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONTENT_FILTER && err.status === 400
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+await runAsyncTest('6.3. Gemini Adapter: Candidate Safety Block (CONTENT_FILTER)', async () => {
+  globalThis.fetch = async () => new Response(
+    JSON.stringify({
+      candidates: [
+        {
+          content: { parts: [{ text: '' }] },
+          finishReason: 'SAFETY'
+        }
+      ]
+    }),
+    { status: 200 }
+  );
+
+  try {
+    const adapter = new GeminiAdapter({ defaultModel: 'gemini-1.5-pro' });
+    await assert.rejects(
+      () => adapter.generateCompletion(
+        { messages: [{ role: 'user', content: 'Query' }] },
+        { apiKey: 'key' }
+      ),
+      (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONTENT_FILTER && err.status === 400
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+await runAsyncTest('6.4. Gemini Adapter: Empty Candidates Without Block Reason (MALFORMED_RESPONSE)', async () => {
+  globalThis.fetch = async () => new Response(
+    JSON.stringify({ candidates: [] }),
+    { status: 200 }
+  );
+
+  try {
+    const adapter = new GeminiAdapter({ defaultModel: 'gemini-1.5-pro' });
+    await assert.rejects(
+      () => adapter.generateCompletion(
+        { messages: [{ role: 'user', content: 'Query' }] },
+        { apiKey: 'key' }
+      ),
+      (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.MALFORMED_RESPONSE && err.status === 502
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+await runAsyncTest('6.5. Gemini Adapter: Malformed Candidate Parts (MALFORMED_RESPONSE)', async () => {
+  globalThis.fetch = async () => new Response(
+    JSON.stringify({
+      candidates: [{ content: { parts: [] } }]
+    }),
+    { status: 200 }
+  );
+
+  try {
+    const adapter = new GeminiAdapter({ defaultModel: 'gemini-1.5-pro' });
+    await assert.rejects(
+      () => adapter.generateCompletion(
+        { messages: [{ role: 'user', content: 'Query' }] },
+        { apiKey: 'key' }
+      ),
+      (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.MALFORMED_RESPONSE && err.status === 502
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+// -------------------------------------------------------------------
+// 7. P32-06: Strict Adapter Registration & Registry Tests
+// -------------------------------------------------------------------
+runTest('7.1. AdapterRegistry: Resolves All 4 Supported Providers', () => {
+  const registry = new AdapterRegistry();
+
+  assert.ok(registry.getAdapter('mistral') instanceof MistralAdapter);
+  assert.ok(registry.getAdapter('openai') instanceof OpenAIAdapter);
+  assert.ok(registry.getAdapter('anthropic') instanceof AnthropicAdapter);
+  assert.ok(registry.getAdapter('gemini') instanceof GeminiAdapter);
+
+  // Case-insensitive resolution
+  assert.ok(registry.getAdapter('MISTRAL') instanceof MistralAdapter);
+  assert.ok(registry.getAdapter('OpenAI') instanceof OpenAIAdapter);
+});
+
+runTest('7.2. AdapterRegistry: Strict Rejection of Unsupported Providers', () => {
+  const registry = new AdapterRegistry();
+
+  assert.throws(
+    () => registry.getAdapter('cohere'),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR
+  );
+
+  assert.throws(
+    () => registry.getAdapter('llama'),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR
+  );
+
+  assert.throws(
+    () => registry.getAdapter(''),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR
+  );
+});
+
+runTest('7.3. P32-06: Valid Custom Adapter Registration', () => {
+  const registry = new AdapterRegistry();
+  const customMistral = new MistralAdapter({ defaultModel: 'mistral-medium-custom' });
+
+  registry.registerAdapter('mistral', customMistral);
+  assert.equal(registry.getAdapter('mistral'), customMistral);
+});
+
+runTest('7.4. P32-06: Rejection of Invalid Adapter Instances during Registration', () => {
+  const registry = new AdapterRegistry();
+
+  // Null adapter
+  assert.throws(
+    () => registry.registerAdapter('mistral', null),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR
+  );
+
+  // Primitive adapter
+  assert.throws(
+    () => registry.registerAdapter('mistral', 'not-an-adapter'),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR
+  );
+
+  // Missing generateCompletion
+  assert.throws(
+    () => registry.registerAdapter('mistral', { provider: 'mistral' }),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR && err.message.includes('generateCompletion')
+  );
+
+  // Provider identity mismatch (adapter declares openai, registered as mistral)
+  assert.throws(
+    () => registry.registerAdapter('mistral', { provider: 'openai', generateCompletion: async () => {} }),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR && err.message.includes('mismatch')
+  );
+
+  // Unsupported provider registration
+  assert.throws(
+    () => registry.registerAdapter('unsupported-llm', { generateCompletion: async () => {} }),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR
+  );
+});
+
+// -------------------------------------------------------------------
+// 8. Parameter Bounds, Finish Reasons & Missing Metadata
+// -------------------------------------------------------------------
+runTest('8.1. Parameter Bounds: Rejection of Invalid Temperature & MaxTokens Values', () => {
+  const adapter = new MistralAdapter({ defaultModel: 'mistral-large-latest' });
+
+  // Negative temperature
+  assert.throws(
+    () => adapter.normalizeRequest(
+      { messages: [{ role: 'user', content: 'Test' }], temperature: -0.5 },
+      { apiKey: 'key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR
+  );
+
+  // Temperature > 2.0
+  assert.throws(
+    () => adapter.normalizeRequest(
+      { messages: [{ role: 'user', content: 'Test' }], temperature: 2.5 },
+      { apiKey: 'key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR
+  );
+
+  // maxTokens <= 0
+  assert.throws(
+    () => adapter.normalizeRequest(
+      { messages: [{ role: 'user', content: 'Test' }], maxTokens: 0 },
+      { apiKey: 'key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR
+  );
+
+  // Non-integer maxTokens
+  assert.throws(
+    () => adapter.normalizeRequest(
+      { messages: [{ role: 'user', content: 'Test' }], maxTokens: 12.5 },
+      { apiKey: 'key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR
+  );
+});
+
+runTest('8.2. Finish Reason Normalization Across Providers', () => {
+  assert.equal(normalizeFinishReason('stop'), 'stop');
+  assert.equal(normalizeFinishReason('STOP'), 'stop');
+  assert.equal(normalizeFinishReason('end_turn'), 'stop');
+  assert.equal(normalizeFinishReason('stop_sequence'), 'stop');
+
+  assert.equal(normalizeFinishReason('length'), 'length');
+  assert.equal(normalizeFinishReason('max_tokens'), 'length');
+  assert.equal(normalizeFinishReason('MAX_TOKENS'), 'length');
+
+  assert.equal(normalizeFinishReason('content_filter'), 'content_filter');
+  assert.equal(normalizeFinishReason('SAFETY'), 'content_filter');
+
+  assert.equal(normalizeFinishReason('unknown_reason'), 'unknown');
+  assert.equal(normalizeFinishReason(null), 'unknown');
+  assert.equal(normalizeFinishReason(undefined), 'unknown');
+});
+
+await runAsyncTest('8.3. Graceful Handling of Missing Usage Metadata', async () => {
+  globalThis.fetch = async () => new Response(
+    JSON.stringify({
+      id: 'test-no-usage',
+      model: 'gpt-4o',
+      choices: [{ message: { content: 'Response without usage stats.' }, finish_reason: 'stop' }]
+    }),
+    { status: 200 }
+  );
+
+  try {
+    const adapter = new OpenAIAdapter({ defaultModel: 'gpt-4o' });
+    const result = await adapter.generateCompletion(
+      { messages: [{ role: 'user', content: 'Test' }] },
+      { apiKey: 'test-key' }
+    );
+
+    assert.equal(result.text, 'Response without usage stats.');
+    assert.equal(result.usage.promptTokens, undefined);
+    assert.equal(result.usage.completionTokens, undefined);
+    assert.equal(result.usage.totalTokens, undefined);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+// -------------------------------------------------------------------
+// 9. P32-R01: Namespaced Provider Options Validation & Wiring
+// -------------------------------------------------------------------
+runTest('9.1. Empty providerOptions: {} is deterministic no-op across all adapters', () => {
+  const adapters = [
+    new MistralAdapter({ defaultModel: 'mistral-large-latest' }),
+    new OpenAIAdapter({ defaultModel: 'gpt-4o' }),
+    new AnthropicAdapter({ defaultModel: 'claude-3-5-sonnet-20241022' }),
+    new GeminiAdapter({ defaultModel: 'gemini-1.5-pro' })
+  ];
+
+  for (const adapter of adapters) {
+    const res = adapter.normalizeRequest(
+      {
+        messages: [{ role: 'user', content: 'Hello' }],
+        providerOptions: {}
+      },
+      { apiKey: 'test-key' }
+    );
+    assert.deepEqual(res.providerOptions, {});
+  }
+});
+
+await runAsyncTest('9.2. MistralAdapter: Validates and wires safe_prompt and random_seed into payload', async () => {
+  let capturedBody = null;
+  globalThis.fetch = async (url, opts) => {
+    capturedBody = JSON.parse(opts.body);
+    return new Response(
+      JSON.stringify({
+        id: 'test-mistral',
+        model: 'mistral-large-latest',
+        choices: [{ message: { content: 'Mistral response' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 }
+      }),
+      { status: 200 }
+    );
+  };
+
+  try {
+    const adapter = new MistralAdapter({ defaultModel: 'mistral-large-latest' });
+    const res = await adapter.generateCompletion(
+      {
+        messages: [{ role: 'user', content: 'Test' }],
+        providerOptions: {
+          mistral: {
+            safe_prompt: true,
+            random_seed: 42
+          }
+        }
+      },
+      { apiKey: 'test-key' }
+    );
+
+    assert.equal(res.text, 'Mistral response');
+    assert.equal(capturedBody.safe_prompt, true);
+    assert.equal(capturedBody.random_seed, 42);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+await runAsyncTest('9.3. OpenAIAdapter: Validates and wires user and seed into payload', async () => {
+  let capturedBody = null;
+  globalThis.fetch = async (url, opts) => {
+    capturedBody = JSON.parse(opts.body);
+    return new Response(
+      JSON.stringify({
+        id: 'test-openai',
+        model: 'gpt-4o',
+        choices: [{ message: { content: 'OpenAI response' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 5, completion_tokens: 15, total_tokens: 20 }
+      }),
+      { status: 200 }
+    );
+  };
+
+  try {
+    const adapter = new OpenAIAdapter({ defaultModel: 'gpt-4o' });
+    const res = await adapter.generateCompletion(
+      {
+        messages: [{ role: 'user', content: 'Test' }],
+        providerOptions: {
+          openai: {
+            user: 'analyst-user-uuid-1234',
+            seed: 9999
+          }
+        }
+      },
+      { apiKey: 'test-key' }
+    );
+
+    assert.equal(res.text, 'OpenAI response');
+    assert.equal(capturedBody.user, 'analyst-user-uuid-1234');
+    assert.equal(capturedBody.seed, 9999);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+await runAsyncTest('9.4. AnthropicAdapter: Validates and wires top_k into payload', async () => {
+  let capturedBody = null;
+  globalThis.fetch = async (url, opts) => {
+    capturedBody = JSON.parse(opts.body);
+    return new Response(
+      JSON.stringify({
+        id: 'test-anthropic',
+        model: 'claude-3-5-sonnet-20241022',
+        content: [{ type: 'text', text: 'Anthropic response' }],
+        stop_reason: 'end_turn',
+        usage: { input_tokens: 12, output_tokens: 24 }
+      }),
+      { status: 200 }
+    );
+  };
+
+  try {
+    const adapter = new AnthropicAdapter({ defaultModel: 'claude-3-5-sonnet-20241022' });
+    const res = await adapter.generateCompletion(
+      {
+        messages: [{ role: 'user', content: 'Test' }],
+        providerOptions: {
+          anthropic: {
+            top_k: 40
+          }
+        }
+      },
+      { apiKey: 'test-key' }
+    );
+
+    assert.equal(res.text, 'Anthropic response');
+    assert.equal(capturedBody.top_k, 40);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+await runAsyncTest('9.5. GeminiAdapter: Validates and wires topK into generationConfig payload', async () => {
+  let capturedBody = null;
+  globalThis.fetch = async (url, opts) => {
+    capturedBody = JSON.parse(opts.body);
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: { parts: [{ text: 'Gemini response' }] },
+            finishReason: 'STOP'
+          }
+        ],
+        usageMetadata: { promptTokenCount: 15, candidatesTokenCount: 30, totalTokenCount: 45 }
+      }),
+      { status: 200 }
+    );
+  };
+
+  try {
+    const adapter = new GeminiAdapter({ defaultModel: 'gemini-1.5-pro' });
+    const res = await adapter.generateCompletion(
+      {
+        messages: [{ role: 'user', content: 'Test' }],
+        providerOptions: {
+          gemini: {
+            topK: 25
+          }
+        }
+      },
+      { apiKey: 'test-key' }
+    );
+
+    assert.equal(res.text, 'Gemini response');
+    assert.ok(capturedBody.generationConfig);
+    assert.equal(capturedBody.generationConfig.topK, 25);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+runTest('9.6. Rejection of Cross-Provider Options (CONFIG_ERROR)', () => {
+  const openaiAdapter = new OpenAIAdapter({ defaultModel: 'gpt-4o' });
+  const mistralAdapter = new MistralAdapter({ defaultModel: 'mistral-large-latest' });
+
+  // OpenAI adapter receiving mistral options
+  assert.throws(
+    () => openaiAdapter.normalizeRequest(
+      {
+        messages: [{ role: 'user', content: 'Hi' }],
+        providerOptions: { mistral: { safe_prompt: true } }
+      },
+      { apiKey: 'key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR && err.message.includes('Cross-provider options')
+  );
+
+  // Mistral adapter receiving openai options
+  assert.throws(
+    () => mistralAdapter.normalizeRequest(
+      {
+        messages: [{ role: 'user', content: 'Hi' }],
+        providerOptions: { openai: { user: 'user-1' } }
+      },
+      { apiKey: 'key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR && err.message.includes('Cross-provider options')
+  );
+});
+
+runTest('9.7. Rejection of Unknown Nested Options (CONFIG_ERROR)', () => {
+  const mistral = new MistralAdapter({ defaultModel: 'mistral-large-latest' });
+  const anthropic = new AnthropicAdapter({ defaultModel: 'claude-3-5-sonnet-20241022' });
+
+  assert.throws(
+    () => mistral.normalizeRequest(
+      {
+        messages: [{ role: 'user', content: 'Hi' }],
+        providerOptions: { mistral: { unknown_setting: 123 } }
+      },
+      { apiKey: 'key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR && err.message.includes('Unsupported provider option')
+  );
+
+  assert.throws(
+    () => anthropic.normalizeRequest(
+      {
+        messages: [{ role: 'user', content: 'Hi' }],
+        providerOptions: { anthropic: { unsupported_flag: true } }
+      },
+      { apiKey: 'key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR && err.message.includes('Unsupported provider option')
+  );
+});
+
+runTest('9.8. Rejection of Security-Sensitive Overrides (CONFIG_ERROR)', () => {
+  const openai = new OpenAIAdapter({ defaultModel: 'gpt-4o' });
+
+  // Sensitive override attempt at top level of providerOptions
+  assert.throws(
+    () => openai.normalizeRequest(
+      {
+        messages: [{ role: 'user', content: 'Hi' }],
+        providerOptions: { apiKey: 'injected-key' }
+      },
+      { apiKey: 'key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR && err.message.includes('Security-sensitive')
+  );
+
+  // Sensitive override attempt nested inside providerOptions.openai
+  assert.throws(
+    () => openai.normalizeRequest(
+      {
+        messages: [{ role: 'user', content: 'Hi' }],
+        providerOptions: { openai: { headers: { Authorization: 'Bearer evil' } } }
+      },
+      { apiKey: 'key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR && err.message.includes('Security-sensitive')
+  );
+
+  // Sensitive override endpoint / url
+  assert.throws(
+    () => openai.normalizeRequest(
+      {
+        messages: [{ role: 'user', content: 'Hi' }],
+        providerOptions: { openai: { endpoint: 'https://evil.proxy' } }
+      },
+      { apiKey: 'key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR && err.message.includes('Security-sensitive')
+  );
+});
+
+runTest('9.9. Rejection of Invalid Value Types (CONFIG_ERROR)', () => {
+  const mistral = new MistralAdapter({ defaultModel: 'mistral-large-latest' });
+  const openai = new OpenAIAdapter({ defaultModel: 'gpt-4o' });
+  const anthropic = new AnthropicAdapter({ defaultModel: 'claude-3-5-sonnet-20241022' });
+  const gemini = new GeminiAdapter({ defaultModel: 'gemini-1.5-pro' });
+
+  // Mistral safe_prompt must be boolean
+  assert.throws(
+    () => mistral.normalizeRequest(
+      { messages: [{ role: 'user', content: 'Hi' }], providerOptions: { mistral: { safe_prompt: 'true' } } },
+      { apiKey: 'key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR
+  );
+
+  // Mistral random_seed must be integer >= 0
+  assert.throws(
+    () => mistral.normalizeRequest(
+      { messages: [{ role: 'user', content: 'Hi' }], providerOptions: { mistral: { random_seed: -1 } } },
+      { apiKey: 'key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR
+  );
+  assert.throws(
+    () => mistral.normalizeRequest(
+      { messages: [{ role: 'user', content: 'Hi' }], providerOptions: { mistral: { random_seed: 3.14 } } },
+      { apiKey: 'key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR
+  );
+
+  // OpenAI user must be non-empty string
+  assert.throws(
+    () => openai.normalizeRequest(
+      { messages: [{ role: 'user', content: 'Hi' }], providerOptions: { openai: { user: '   ' } } },
+      { apiKey: 'key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR
+  );
+  assert.throws(
+    () => openai.normalizeRequest(
+      { messages: [{ role: 'user', content: 'Hi' }], providerOptions: { openai: { user: 12345 } } },
+      { apiKey: 'key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR
+  );
+
+  // Anthropic top_k must be integer > 0
+  assert.throws(
+    () => anthropic.normalizeRequest(
+      { messages: [{ role: 'user', content: 'Hi' }], providerOptions: { anthropic: { top_k: 0 } } },
+      { apiKey: 'key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR
+  );
+  assert.throws(
+    () => anthropic.normalizeRequest(
+      { messages: [{ role: 'user', content: 'Hi' }], providerOptions: { anthropic: { top_k: -10 } } },
+      { apiKey: 'key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR
+  );
+
+  // Gemini topK must be integer > 0
+  assert.throws(
+    () => gemini.normalizeRequest(
+      { messages: [{ role: 'user', content: 'Hi' }], providerOptions: { gemini: { topK: 0 } } },
+      { apiKey: 'key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR
+  );
+  assert.throws(
+    () => gemini.normalizeRequest(
+      { messages: [{ role: 'user', content: 'Hi' }], providerOptions: { gemini: { topK: 2.5 } } },
+      { apiKey: 'key' }
+    ),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR
+  );
+});
+
+// -------------------------------------------------------------------
+// 10. P32-R02: Mandatory Adapter Provider Identity in AdapterRegistry
+// -------------------------------------------------------------------
+runTest('10.1. Rejection of Missing, Undefined, Null, or Non-String provider on Adapter Registration', () => {
+  const registry = new AdapterRegistry();
+
+  // Missing provider property
+  assert.throws(
+    () => registry.registerAdapter('mistral', { generateCompletion: async () => {} }),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR && err.message.includes("must declare a non-empty string 'provider' property")
+  );
+
+  // Null provider property
+  assert.throws(
+    () => registry.registerAdapter('mistral', { provider: null, generateCompletion: async () => {} }),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR && err.message.includes("must declare a non-empty string 'provider' property")
+  );
+
+  // Undefined provider property
+  assert.throws(
+    () => registry.registerAdapter('mistral', { provider: undefined, generateCompletion: async () => {} }),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR && err.message.includes("must declare a non-empty string 'provider' property")
+  );
+
+  // Non-string provider property (number, boolean)
+  assert.throws(
+    () => registry.registerAdapter('mistral', { provider: 123, generateCompletion: async () => {} }),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR && err.message.includes("must declare a non-empty string 'provider' property")
+  );
+  assert.throws(
+    () => registry.registerAdapter('mistral', { provider: true, generateCompletion: async () => {} }),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR && err.message.includes("must declare a non-empty string 'provider' property")
+  );
+});
+
+runTest('10.2. Rejection of Empty or Whitespace-Only provider on Adapter Registration', () => {
+  const registry = new AdapterRegistry();
+
+  assert.throws(
+    () => registry.registerAdapter('mistral', { provider: '', generateCompletion: async () => {} }),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR && err.message.includes("must declare a non-empty string 'provider' property")
+  );
+
+  assert.throws(
+    () => registry.registerAdapter('mistral', { provider: '   ', generateCompletion: async () => {} }),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR && err.message.includes("must declare a non-empty string 'provider' property")
+  );
+});
+
+runTest('10.3. Rejection of Mismatched Provider on Adapter Registration', () => {
+  const registry = new AdapterRegistry();
+
+  assert.throws(
+    () => registry.registerAdapter('mistral', { provider: 'openai', generateCompletion: async () => {} }),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR && err.message.includes("Provider identity mismatch")
+  );
+
+  assert.throws(
+    () => registry.registerAdapter('anthropic', { provider: 'gemini', generateCompletion: async () => {} }),
+    (err) => err instanceof InferenceError && err.code === INFERENCE_ERROR_CODES.CONFIG_ERROR && err.message.includes("Provider identity mismatch")
+  );
+});
+
+runTest('10.4. Acceptance of Valid Adapter with Case-Insensitive Matching Provider Identity', () => {
+  const registry = new AdapterRegistry();
+
+  const customAdapter = {
+    provider: '  MISTRAL  ',
+    generateCompletion: async () => ({ text: 'custom' })
+  };
+
+  registry.registerAdapter('mistral', customAdapter);
+  assert.equal(registry.getAdapter('mistral'), customAdapter);
+});
+
+// -------------------------------------------------------------------
+// 11. P32-R03: Gemini Safety Classification & Non-Blocked Finish Reasons
+// -------------------------------------------------------------------
+await runAsyncTest('11.1. Candidate Blocked Finish Reasons (SAFETY, RECITATION, BLOCKLIST, PROHIBITED_CONTENT, SPII) map to CONTENT_FILTER (HTTP 400)', async () => {
+  const blockedReasons = ['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII'];
+
+  for (const reason of blockedReasons) {
+    globalThis.fetch = async () => new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: { parts: [{ text: '' }] },
+            finishReason: reason
+          }
+        ]
+      }),
+      { status: 200 }
+    );
+
+    try {
+      const adapter = new GeminiAdapter({ defaultModel: 'gemini-1.5-pro' });
+      await assert.rejects(
+        () => adapter.generateCompletion(
+          { messages: [{ role: 'user', content: 'Query' }] },
+          { apiKey: 'key' }
+        ),
+        (err) => {
+          assert.ok(err instanceof InferenceError);
+          assert.equal(err.code, INFERENCE_ERROR_CODES.CONTENT_FILTER);
+          assert.equal(err.status, 400);
+          assert.equal(err.provider, 'gemini');
+          assert.equal(err.reasonCategory, reason);
+          assert.equal(err.message, STANDARD_PUBLIC_MESSAGES.CONTENT_FILTER);
+          return true;
+        }
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }
+});
+
+await runAsyncTest('11.2. Prompt Feedback Block Reasons map to CONTENT_FILTER (HTTP 400)', async () => {
+  const promptBlockReasons = ['SAFETY', 'BLOCKLIST', 'PROHIBITED_CONTENT'];
+
+  for (const reason of promptBlockReasons) {
+    globalThis.fetch = async () => new Response(
+      JSON.stringify({
+        candidates: [],
+        promptFeedback: { blockReason: reason }
+      }),
+      { status: 200 }
+    );
+
+    try {
+      const adapter = new GeminiAdapter({ defaultModel: 'gemini-1.5-pro' });
+      await assert.rejects(
+        () => adapter.generateCompletion(
+          { messages: [{ role: 'user', content: 'Query' }] },
+          { apiKey: 'key' }
+        ),
+        (err) => {
+          assert.ok(err instanceof InferenceError);
+          assert.equal(err.code, INFERENCE_ERROR_CODES.CONTENT_FILTER);
+          assert.equal(err.status, 400);
+          assert.equal(err.provider, 'gemini');
+          assert.equal(err.reasonCategory, reason);
+          return true;
+        }
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }
+});
+
+await runAsyncTest('11.3. Non-Blocked Finish Reasons (STOP, MAX_TOKENS, OTHER) do NOT map to CONTENT_FILTER', async () => {
+  const testCases = [
+    { rawReason: 'STOP', expectedNormalized: 'stop' },
+    { rawReason: 'MAX_TOKENS', expectedNormalized: 'length' },
+    { rawReason: 'OTHER', expectedNormalized: 'unknown' }
+  ];
+
+  for (const { rawReason, expectedNormalized } of testCases) {
+    globalThis.fetch = async () => new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: { parts: [{ text: `Successful text for ${rawReason}` }] },
+            finishReason: rawReason
+          }
+        ],
+        usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 10, totalTokenCount: 15 }
+      }),
+      { status: 200 }
+    );
+
+    try {
+      const adapter = new GeminiAdapter({ defaultModel: 'gemini-1.5-pro' });
+      const result = await adapter.generateCompletion(
+        { messages: [{ role: 'user', content: 'Normal prompt' }] },
+        { apiKey: 'key' }
+      );
+
+      assert.equal(result.text, `Successful text for ${rawReason}`);
+      assert.equal(result.finishReason, expectedNormalized);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }
+});
+
+// -------------------------------------------------------------------
+// Summary
+// -------------------------------------------------------------------
+console.log('======================================================================');
+console.log(`ADAPTERS TEST SUMMARY: ${passedTests} PASSED, ${failedTests} FAILED (Total: ${passedTests + failedTests})`);
+console.log('======================================================================');
+
+if (failedTests > 0) {
+  process.exit(1);
+}
+
+
+===============================================================================
+FILE: server/src/controllers/sessionController.js
+===============================================================================
+import mongoose from 'mongoose';
+import Session from '../models/Session.js';
+import Message from '../models/Message.js';
+
+/**
+ * POST /api/sessions
+ * Creates a new agent session strictly owned by the authenticated user.
+ */
+export async function createSession(req, res, next) {
+  try {
+    const userId = req.user?._id;
+    if (!userId) {
+      return res.status(401).json({
+        error: {
+          code: 'AUTHENTICATION_REQUIRED',
+          message: 'Authentication is required to create a session.'
+        }
+      });
+    }
+
+    const { agentName, model } = req.body || {};
+
+    const sessionData = {
+      userId
+    };
+
+    if (typeof agentName === 'string' && agentName.trim()) {
+      sessionData.agentName = agentName.trim();
+    }
+    if (typeof model === 'string' && model.trim()) {
+      sessionData.model = model.trim();
+    }
+
+    const session = await Session.create(sessionData);
+
+    return res.status(201).json(session);
+  } catch (error) {
+    return next(error);
+  }
+}
+
+/**
+ * GET /api/sessions
+ * Retrieves all sessions belonging strictly to the authenticated user.
+ */
+export async function listSessions(req, res, next) {
+  try {
+    const userId = req.user?._id;
+    if (!userId) {
+      return res.status(401).json({
+        error: {
+          code: 'AUTHENTICATION_REQUIRED',
+          message: 'Authentication is required to list sessions.'
+        }
+      });
+    }
+
+    const sessions = await Session.find({ userId }).sort({ createdAt: -1 });
+
+    return res.status(200).json({ sessions });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+/**
+ * GET /api/sessions/:id
+ * Retrieves a specific session and its chronological message history.
+ * Strictly scoped to the authenticated user; cross-tenant requests return 404.
+ */
+export async function getSessionById(req, res, next) {
+  try {
+    const { id } = req.params;
+
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({
+        error: {
+          code: 'INVALID_SESSION_ID',
+          message: 'The provided session ID is not a valid MongoDB ObjectId.'
+        }
+      });
+    }
+
+    const userId = req.user?._id;
+    if (!userId) {
+      return res.status(401).json({
+        error: {
+          code: 'AUTHENTICATION_REQUIRED',
+          message: 'Authentication is required to access a session.'
+        }
+      });
+    }
+
+    const session = await Session.findOne({
+      _id: id,
+      userId
+    });
+
+    if (!session) {
+      return res.status(404).json({
+        error: {
+          code: 'SESSION_NOT_FOUND',
+          message: `Session with ID '${id}' was not found.`
+        }
+      });
+    }
+
+    const messages = await Message.find({ sessionId: id }).sort({ timestamp: 1 });
+
+    return res.status(200).json({
+      session,
+      messages
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+/**
+ * DELETE /api/sessions/:id/messages
+ * Clears message history for a given session while preserving the session entity.
+ * Strictly scoped to the authenticated user; cross-tenant requests return 404.
+ */
+export async function clearSessionMessages(req, res, next) {
+  try {
+    const { id } = req.params;
+
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({
+        error: {
+          code: 'INVALID_SESSION_ID',
+          message: 'The provided session ID is not a valid MongoDB ObjectId.'
+        }
+      });
+    }
+
+    const userId = req.user?._id;
+    if (!userId) {
+      return res.status(401).json({
+        error: {
+          code: 'AUTHENTICATION_REQUIRED',
+          message: 'Authentication is required to clear session messages.'
+        }
+      });
+    }
+
+    const session = await Session.findOne({
+      _id: id,
+      userId
+    });
+
+    if (!session) {
+      return res.status(404).json({
+        error: {
+          code: 'SESSION_NOT_FOUND',
+          message: `Session with ID '${id}' was not found.`
+        }
+      });
+    }
+
+    const result = await Message.deleteMany({ sessionId: id });
+
+    return res.status(200).json({
+      success: true,
+      message: 'Conversation history cleared successfully.',
+      clearedCount: result.deletedCount
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+export default {
+  createSession,
+  listSessions,
+  getSessionById,
+  clearSessionMessages
+};
+
+===============================================================================
+FILE: server/src/controllers/chatController.js
+===============================================================================
+import mongoose from 'mongoose';
+import Session from '../models/Session.js';
+import Message from '../models/Message.js';
+import mistralService from '../services/mistralService.js';
+
+/**
+ * POST /api/chat/completions
+ * Dispatches a user prompt to the Mistral AI agent, preserving conversation context and message persistence.
+ * Strictly verifies authenticated user ownership of the session before persisting messages or invoking inference.
+ */
+export async function handleChatCompletion(req, res, next) {
+  try {
+    const { sessionId, content } = req.body || {};
+
+    // 1. Validate sessionId format
+    if (!sessionId || typeof sessionId !== 'string' || !mongoose.Types.ObjectId.isValid(sessionId)) {
+      return res.status(400).json({
+        error: {
+          code: 'INVALID_SESSION_ID',
+          message: 'A valid MongoDB sessionId must be provided.'
+        }
+      });
+    }
+
+    // 2. Validate message content
+    if (!content || typeof content !== 'string' || !content.trim()) {
+      return res.status(400).json({
+        error: {
+          code: 'INVALID_MESSAGE_CONTENT',
+          message: 'Message content cannot be empty.'
+        }
+      });
+    }
+
+    // 3. Confirm authentication & session ownership
+    const userId = req.user?._id;
+    if (!userId) {
+      return res.status(401).json({
+        error: {
+          code: 'AUTHENTICATION_REQUIRED',
+          message: 'Authentication is required to send messages to a session.'
+        }
+      });
+    }
+
+    // 4. Confirm that session exists and belongs strictly to the authenticated user
+    const session = await Session.findOne({
+      _id: sessionId,
+      userId
+    });
+    if (!session) {
+      return res.status(404).json({
+        error: {
+          code: 'SESSION_NOT_FOUND',
+          message: `Session with ID '${sessionId}' was not found.`
+        }
+      });
+    }
+
+    // 5. Persist the user's message
+    const userMessage = await Message.create({
+      sessionId: session._id,
+      content: content.trim(),
+      role: 'user',
+      timestamp: new Date(),
+      isError: false
+    });
+
+    // 6. Retrieve conversation history (chronological order)
+    // Note: This query already includes the newly saved userMessage at the end.
+    const historyDocs = await Message.find({ sessionId: session._id }).sort({ timestamp: 1 });
+
+    const historyPayload = historyDocs.map((doc) => ({
+      role: doc.role,
+      content: doc.content
+    }));
+
+    // 7. Send history to Mistral AI through the backend service
+    let completionResult;
+    try {
+      completionResult = await mistralService.sendChatCompletion(historyPayload, {
+        model: session.model
+      });
+    } catch (mistralError) {
+      // Record the error message bubble in the session
+      const savedErrorMessage = await Message.create({
+        sessionId: session._id,
+        content: `Error: ${mistralError.message}`,
+        role: 'assistant',
+        timestamp: new Date(),
+        isError: true
+      });
+
+      const statusCode = mistralError.status || 502;
+      return res.status(statusCode).json({
+        error: {
+          code: mistralError.code || 'MISTRAL_SERVICE_ERROR',
+          message: mistralError.message
+        },
+        message: savedErrorMessage
+      });
+    }
+
+    // 8. Persist the assistant response
+    const assistantMessage = await Message.create({
+      sessionId: session._id,
+      content: completionResult.content,
+      role: 'assistant',
+      timestamp: new Date(),
+      isError: false
+    });
+
+    // 9. Return the assistant response message
+    return res.status(200).json(assistantMessage);
+  } catch (error) {
+    return next(error);
+  }
+}
+
+export default {
+  handleChatCompletion
+};
+
+===============================================================================
+FILE: server/src/models/Session.js
+===============================================================================
+import mongoose from 'mongoose';
+
+const sessionSchema = new mongoose.Schema(
+  {
+    userId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      required: [true, 'User ID is required for session ownership'],
+      index: true
+    },
+    agentName: {
+      type: String,
+      default: 'Data analyst',
+      trim: true
+    },
+    model: {
+      type: String,
+      default: 'mistral-large-latest',
+      trim: true
+    },
+    createdAt: {
+      type: Date,
+      default: Date.now
+    },
+    environmentId: {
+      type: String,
+      default: null
+    },
+    datasetPath: {
+      type: String,
+      default: null
+    },
+    datasetSummary: {
+      type: String,
+      default: null
+    }
+  },
+  {
+    toJSON: {
+      virtuals: true,
+      transform: (doc, ret) => {
+        ret.id = ret._id.toString();
+        return ret;
+      }
+    }
+  }
+);
+
+// Compound index for chronological session retrieval per tenant user
+sessionSchema.index({ userId: 1, createdAt: -1 });
+
+export const Session = mongoose.model('Session', sessionSchema);
+export default Session;
+
+
+===============================================================================
+SECTION 3: KEY ARCHITECTURAL SCHEMAS & PAYLOAD CONSTRUCTION HIGHLIGHTS
+===============================================================================
+
+--- 3.1. Provider Options Validation Schema (server/src/services/adapters/BaseAdapter.js) ---
+export const SUPPORTED_PROVIDER_OPTIONS = {
+  mistral: {
+    safe_prompt: (v) => typeof v === 'boolean',
+    random_seed: (v) => Number.isInteger(v) && v >= 0
+  },
+  openai: {
+    user: (v) => typeof v === 'string' && v.trim().length > 0,
+    seed: (v) => Number.isInteger(v)
+  },
+  anthropic: {
+    top_k: (v) => Number.isInteger(v) && v > 0
+  },
+  gemini: {
+    topK: (v) => Number.isInteger(v) && v > 0
+  }
+};
+
+export const SECURITY_SENSITIVE_KEYS = [
+  'apikey', 'api_key', 'key', 'token', 'headers', 'header', 'url',
+  'endpoint', 'baseurl', 'base_url', 'signal', 'timeout', 'timeoutms',
+  'model', 'messages', 'auth', 'authorization'
+];
+
+--- 3.2. Gemini Blocked & Allowlisted Finish Reasons ---
+export const GEMINI_BLOCKED_FINISH_REASONS = [
+  'SAFETY',
+  'RECITATION',
+  'BLOCKLIST',
+  'PROHIBITED_CONTENT',
+  'SPII'
+];
+
+export const ALLOWED_CONTENT_FILTER_REASONS = [
+  'SAFETY',
+  'RECITATION',
+  'BLOCKLIST',
+  'PROHIBITED_CONTENT',
+  'SPII',
+  'OTHER',
+  'CONTENT_FILTER'
+];
+
+===============================================================================
+SECTION 4: WORKING TREE STATUS
+===============================================================================
+
+M client/src/services/api.js
+ M package.json
+ M server/.env.example
+ M server/src/controllers/authController.js
+ M server/src/controllers/chatController.js
+ M server/src/controllers/keyController.js
+ M server/src/controllers/sessionController.js
+ M server/src/middleware/errorHandler.js
+ M server/src/models/ApiKey.js
+ M server/src/models/Session.js
+ M server/src/routes/chatRoutes.js
+ M server/src/routes/keyRoutes.js
+ M server/src/routes/sessionRoutes.js
+ M server/src/server.js
+ M server/src/services/providerValidation.js
+ M server/src/utils/token.js
+ M server/src/utils/vault.js
+ M server/test/auth.test.js
+ M server/test/keys.test.js
+ M server/test/test_phase2.js
+?? docs/
+?? server/src/middleware/rateLimiter.js
+?? server/src/services/adapters/
+?? server/test/adapters.test.js
+?? server/test/sessions.test.js
+
+===============================================================================
+END OF EVIDENCE PACKAGE
+===============================================================================
